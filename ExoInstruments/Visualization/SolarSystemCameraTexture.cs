@@ -1223,6 +1223,10 @@ namespace ExoInstruments.Visualization
             /// </summary>
             public double BiasLevelAdu;
             public double AduRange;
+            /// <summary>The settings this frame was exposed with; the live ones may have moved since.</summary>
+            public float ExposureSeconds;
+            public CameraFilter Filter;
+            public float Gain;
         }
 
         /// <summary>
@@ -1521,6 +1525,9 @@ namespace ExoInstruments.Visualization
                 Trailed = LastFrameTrailed,
                 RegistrationX = LastTargetPixelX,
                 RegistrationY = LastTargetPixelY,
+                ExposureSeconds = inputs.ExposureSeconds,
+                Filter = inputs.Filter,
+                Gain = inputs.IsoGain,
             };
 
             // Same snapshot rule. The range comes out of the apparent diameter rather than from a

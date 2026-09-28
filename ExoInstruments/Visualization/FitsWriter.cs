@@ -158,6 +158,12 @@ namespace ExoInstruments.Visualization
             public double BiasLevelAdu;
 
             /// <summary>
+            /// True for a stack whose sky and dark current were subtracted and whose signed result
+            /// sits on BIASLVL. It must not be dark-calibrated again, and the header says so.
+            /// </summary>
+            public bool BackgroundSubtracted;
+
+            /// <summary>
             /// The 64-bit seed every stochastic element of this frame was drawn from, RANDSEED.
             ///
             /// With the rest of the header this makes the exposure exactly reproducible, which is
@@ -228,6 +234,11 @@ namespace ExoInstruments.Visualization
             {
                 AppendStringCard(sb, "BUNIT", "", "processed product, not raw counts");
                 AppendCommentaryCard(sb, "HISTORY", "stacked/aligned composite; EGAIN omitted deliberately");
+                if (info.BackgroundSubtracted)
+                {
+                    AppendCommentaryCard(sb, "HISTORY", "sky and dark current subtracted; zero level is BIASLVL");
+                    AppendCommentaryCard(sb, "COMMENT", "Already calibrated: do not subtract darks or bias from it.");
+                }
             }
             AppendCard(sb, "FOCALLEN", info.FocalLengthMm.ToString("F2", CultureInfo.InvariantCulture), "focal length (mm)");
             AppendCard(sb, "GAIN", info.Gain.ToString("F3", CultureInfo.InvariantCulture), "camera gain setting");
@@ -357,19 +368,18 @@ namespace ExoInstruments.Visualization
                 AppendCard(sb, "PHOTWIDT", info.EffectiveWidthAngstrom.ToString("F3", CultureInfo.InvariantCulture), "effective photometric width, flat SED (A)");
 
             // The zero point and the pedestal: the two numbers a reduction needs before it can turn
-            // this frame's counts into a magnitude. Written together and only for a raw frame;
+            // this frame's counts into a magnitude. Both are written for a raw frame;
             // a processed composite has neither, for the same reason it has no EGAIN.
-            if (info.IsCalibratedAdu)
+            if (info.IsCalibratedAdu && IsFinite(info.PhotometricZeroPoint))
             {
-                if (IsFinite(info.PhotometricZeroPoint))
-                {
-                    AppendCard(sb, "MAGZERO", info.PhotometricZeroPoint.ToString("F4", CultureInfo.InvariantCulture), "m = -2.5*log10(adu/s) + MAGZERO, flat SED");
-                    AppendCommentaryCard(sb, "COMMENT", "MAGZERO is for a flat source spectrum; a star's own colour");
-                    AppendCommentaryCard(sb, "COMMENT", "enters through its own effective width (see PHOTWIDT).");
-                }
-                if (IsFinite(info.BiasLevelAdu) && info.BiasLevelAdu > 0.0)
-                    AppendCard(sb, "BIASLVL", info.BiasLevelAdu.ToString("F1", CultureInfo.InvariantCulture), "bias pedestal included in the data (adu)");
+                AppendCard(sb, "MAGZERO", info.PhotometricZeroPoint.ToString("F4", CultureInfo.InvariantCulture), "m = -2.5*log10(adu/s) + MAGZERO, flat SED");
+                AppendCommentaryCard(sb, "COMMENT", "MAGZERO is for a flat source spectrum; a star's own colour");
+                AppendCommentaryCard(sb, "COMMENT", "enters through its own effective width (see PHOTWIDT).");
             }
+            // A sky-subtracted stack is put back onto a pedestal too, so it states it.
+            if ((info.IsCalibratedAdu || info.BackgroundSubtracted)
+                && IsFinite(info.BiasLevelAdu) && info.BiasLevelAdu > 0.0)
+                AppendCard(sb, "BIASLVL", info.BiasLevelAdu.ToString("F1", CultureInfo.InvariantCulture), "bias pedestal included in the data (adu)");
         }
 
         // Provenance: what made this frame, and how to make it again. A simulated data product can offer

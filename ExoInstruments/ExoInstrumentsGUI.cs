@@ -726,9 +726,10 @@ namespace ExoInstruments
                 // two no longer happen in the same tick.
                 if (stackBatchRemaining > 0 && solarSystemCamera.HasCapturedPhoto)
                 {
+                    // Exposure as captured: its slider stays live during a series.
                     AstroSubResult subResult = astroStack.AddSub(
                         solarSystemCamera.Filter, solarSystemCamera.GetLastCaptureGray(),
-                        solarSystemCamera.FovDeg, solarSystemCamera.ExposureSeconds,
+                        solarSystemCamera.FovDeg, solarSystemCamera.LastCaptureGeometry.ExposureSeconds,
                         solarSystemCamera.GetDefectPixelIndices(),
                         // The geometry frozen with these pixels, not the camera's live pointing:
                         // the series is pipelined, so the next exposure may already have been
@@ -3570,6 +3571,7 @@ namespace ExoInstruments
             // its subs' mean pedestal, which BIASLVL then states, as a signed image needs one in BITPIX=16.
             bool rawCounts = double.IsNaN(aduRange);
             fitsInfo.BiasLevelAdu = double.IsNaN(biasLevelAdu) ? 0.0 : biasLevelAdu;
+            fitsInfo.BackgroundSubtracted = !rawCounts;
 
             string baseName = System.IO.Path.Combine(dir, $"{TargetFileName()}_{suffix}");
             float[] counts = rawCounts ? gray : ToAduScaleGray(gray, fitsInfo.BiasLevelAdu, aduRange);
@@ -3688,15 +3690,23 @@ namespace ExoInstruments
         }
 
         /// <summary>
-        /// Spreads a processed [0,1] composite over the converter's range, purely so it survives a 16-bit
-        /// container. Not a calibration; see FitsHeaderInfo.IsCalibratedAdu.
+        /// Spreads a processed [0,1] composite's luminance over the converter's range, purely so it survives
+        /// a 16-bit container. Not a calibration; see FitsHeaderInfo.IsCalibratedAdu.
         /// </summary>
         static float[] ToAduScale(Color[] pixels)
         {
             if (pixels == null) return null;
             int max = SolarSystemCameraTexture.AdcMaxCount;
             var outp = new float[pixels.Length];
-            for (int i = 0; i < pixels.Length; i++) outp[i] = Mathf.Clamp01(pixels[i].r) * max;
+            for (int i = 0; i < pixels.Length; i++)
+            {
+                // Rec. 709 luminance of the displayed sRGB colour, in linear light.
+                Color c = pixels[i];
+                double y = 0.2126 * Colorimetry.SrgbTransferToLinear(c.r)
+                         + 0.7152 * Colorimetry.SrgbTransferToLinear(c.g)
+                         + 0.0722 * Colorimetry.SrgbTransferToLinear(c.b);
+                outp[i] = Mathf.Clamp01((float)y) * max;
+            }
             return outp;
         }
 
@@ -3823,27 +3833,29 @@ namespace ExoInstruments
             // alone can't tell you whether softness came from the game's own scaled-space
             // rendering of the body or from this mod's optical model. Saving both side by side
             // makes that attribution a one-glance comparison instead of a guess.
+            // Exposure, gain and filter as captured, not as the controls read now: dark matching keys off them.
+            SolarSystemCameraTexture.CapturedFrameGeometry capture = solarSystemCamera.LastCaptureGeometry;
             var fitsInfo = new FitsWriter.FitsHeaderInfo
             {
-                ExposureSeconds = solarSystemCamera.ExposureSeconds,
+                ExposureSeconds = capture.ExposureSeconds,
                 PixelSizeMicrons = SolarSystemCameraTexture.PixelSizeMicrons,
                 FullWellElectrons = SolarSystemCameraTexture.FullWellElectrons,
                 AdcBits = SolarSystemCameraTexture.ActiveTelescope.AdcBits,
                 ElectronsPerAdu = solarSystemCamera.LastElectronsPerAdu,
                 SaturationAdu = solarSystemCamera.LastSaturationElectrons / System.Math.Max(1e-9, solarSystemCamera.LastElectronsPerAdu),
                 FocalLengthMm = solarSystemCamera.FocalLengthMm,
-                Gain = solarSystemCamera.Gain,
+                Gain = capture.Gain,
                 IsCalibratedAdu = true, // single raw frame straight off the converter
-                FilterName = FilterLabel(solarSystemCamera.Filter),
+                FilterName = FilterLabel(capture.Filter),
                 ObjectName = selectedPhotographyTarget.DisplayName,
                 UtcTimestamp = DateTime.UtcNow,
                 ImageType = "Light Frame",
                 // A raw sub is one pointing at one instant, so it can carry a real WCS, measured
                 // from the same projection that placed the stars in it (see Core.FitsWcs).
-                Wcs = solarSystemCamera.LastCaptureGeometry.Wcs,
-                TrailedByDrift = solarSystemCamera.LastCaptureGeometry.Trailed,
-                FilterCentralWavelengthNm = solarSystemCamera.ActiveFilterCentralWavelengthNm,
-                FilterBandwidthNm = solarSystemCamera.ActiveFilterBandwidthNm,
+                Wcs = capture.Wcs,
+                TrailedByDrift = capture.Trailed,
+                FilterCentralWavelengthNm = SolarSystemCameraTexture.CentralWavelengthNmOf(capture.Filter),
+                FilterBandwidthNm = SolarSystemCameraTexture.BandwidthNmOf(capture.Filter),
             };
             FillCommonFitsMetadata(ref fitsInfo);
             FitsWriter.WriteGrayscale(
