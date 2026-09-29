@@ -3621,10 +3621,12 @@ namespace ExoInstruments
             info.ObservatoryName = spec.SiteName;
             info.ApertureMeters = spec.ApertureMeters;
             info.BinningFactor = SolarSystemCameraTexture.BinningFactor;
-            info.ReadNoiseElectrons = SolarSystemCameraTexture.ReadNoiseElectronsAt(solarSystemCamera.Gain);
+            // The gain the caller recorded: a saved photo's is the one it was captured at, not the control's now.
+            double gainMultiplier = info.Gain > 0f ? info.Gain : solarSystemCamera.Gain;
+            info.ReadNoiseElectrons = SolarSystemCameraTexture.ReadNoiseElectronsAt(gainMultiplier);
 
             // A converter with discrete channels records the channel, as a real WFPC2 header's ATODGAIN does.
-            int gainChannel = spec.GainChannelIndex(solarSystemCamera.Gain);
+            int gainChannel = spec.GainChannelIndex(gainMultiplier);
             if (gainChannel >= 0)
             {
                 info.Gain = (float)spec.GainChannels[gainChannel].Setting;
