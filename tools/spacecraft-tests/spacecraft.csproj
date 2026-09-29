@@ -48,5 +48,7 @@
     <Compile Include="$(Core)/Colorimetry.cs" />
     <Compile Include="$(Core)/CieColourMatchingTable.cs" />
     <Compile Include="$(Core)/FilterCurves.cs" />
+    <Compile Include="$(Core)/CosmicRayTracks.cs" />
+    <Compile Include="$(Core)/Pcg32.cs" />
   </ItemGroup>
 </Project>

@@ -636,9 +636,8 @@ namespace ExoInstruments.Visualization
         private const float CtiReleaseFraction = 0.35f;
 
         // Cosmic ray hits: Pyxel's CosmiX/TARS model (pyxel/models/charge_generation/cosmix)
-        // samples a track length and deposits ionization energy along it; its own angle
-        // sampling is an unused stub in the shipped source, so an isotropic incidence angle
-        // here is no less physical than upstream. Rate is derived, not tuned: sea-level cosmic
+        // samples a track length and deposits ionization energy along it; the track geometry
+        // lives in Core.CosmicRayTracks. Rate is derived, not tuned: sea-level cosmic
         // ray (mostly muon) flux is ~1 cm^-2 min^-1 (Particle Data Group, "Passage of Particles
         // Through Matter" review; Grieder 2001, "Cosmic Rays at Earth"), applied to the active
         // telescope's own real physical silicon area (native sensor width/height at its real
@@ -648,13 +647,6 @@ namespace ExoInstruments.Visualization
         // Spec every call so a telescope switch with a different sensor recomputes the real
         // rate instead of silently keeping the old instrument's.
         private static float CosmicRayHitsPerSecond => ComputeCosmicRayHitsPerSecond();
-        private const int CosmicRayMinTrackPx = 2;
-        private const int CosmicRayMaxTrackPx = 14;
-        // Charge a cosmic-ray track leaves in a pixel, as a fraction of the physical full well. A minimum-
-        // ionising particle crossing the full depletion depth deposits far more than a well can hold, which is
-        // why real cosmic rays read out saturated; 0.85 leaves them just short of it so they stay
-        // distinguishable from a genuinely blown pixel.
-        private const float CosmicRayDepositWellFraction = 0.85f;
 
         // Astigmatism: the radial-quadratic FORM (Seidel aberration theory: S_II/coma scales
         // linearly with field, S_III/astigmatism quadratically; see Schroeder, "Astronomical
@@ -6145,55 +6137,32 @@ namespace ExoInstruments.Visualization
         }
 
         // Cosmic ray hits: a flat Poisson process over the exposure deposits short, randomly angled bright
-        // tracks (Pyxel's CosmiX/TARS approach, minus the angle model; see CosmicRayHitsPerSecond), distinct
-        // from the fixed hot-pixel map since a real muon/proton strike lands anywhere, at a random angle, on
-        // every exposure independently.
+        // tracks (Pyxel's CosmiX/TARS approach; see CosmicRayHitsPerSecond), distinct from the fixed hot-pixel
+        // map since a real muon/proton strike lands anywhere, at a random angle, on every exposure
+        // independently. Each track is traced in native pixels and summed into the binned frame
+        // (Core.CosmicRayTracks), so binning changes how a strike is read out, not how much silicon it crosses.
         private void ApplyCosmicRays(float[] raw, float exposureSeconds, System.Random rng)
         {
-            int w = TextureWidth, h = TextureHeight;
             double expectedHits = CosmicRayHitsPerSecond * exposureSeconds;
             int hits = (int)SamplePoisson(rng, expectedHits);
 
-            for (int n = 0; n < hits; n++)
-            {
-                int x0 = rng.Next(w);
-                int y0 = rng.Next(h);
-                double angle = rng.NextDouble() * 2.0 * Math.PI; // isotropic incidence in the sensor plane
-                int length = CosmicRayMinTrackPx + rng.Next(CosmicRayMaxTrackPx - CosmicRayMinTrackPx);
-                double dx = Math.Cos(angle), dy = Math.Sin(angle);
-
-                // WHAT ONE EVENT DEPOSITS, and why it is not a fraction of full well.
-                //
-                // A cosmic ray leaves a measured amount of charge, and for these detectors it is
-                // published: WFC3 IHB Sect. 5.4.10, "negligible events of less than 500 e- and a
-                // median of ~1000 e-". Spread along a track of a few pixels that is a mark clearly
-                // above read noise and nowhere near saturation, which is what a raw HST frame
-                // actually looks like. The old full-well fraction put ~53,550 e- in every pixel of
-                // every track, some 350 times the published event total, and turned a real and
-                // correctly-counted population of cosmic rays into a screen of white worms.
-                //
-                // Instruments with no published figure keep the old behaviour rather than
-                // borrowing HST's: a sea-level muon through a different depletion depth is not the
-                // same event, and guessing it here would be inventing a measurement.
-                double perEvent = Spec.CosmicRayElectronsPerEvent;
-                float deposit = perEvent > 0.0
-                    ? (float)(perEvent / Math.Max(1, length))
-                    : CosmicRayDepositWellFraction * (float)FullWellElectrons;
-                bool additive = perEvent > 0.0;
-
-                for (int s = 0; s < length; s++)
-                {
-                    int x = x0 + (int)Math.Round(dx * s);
-                    int y = y0 + (int)Math.Round(dy * s);
-                    if (x < 0 || x >= w || y < 0 || y >= h) break;
-                    int i = y * w + x;
-                    // Charge ADDS to what the pixel already collected, and stops at full well:
-                    // a strike does not erase the sky under it, and it cannot hold more than the
-                    // well does. The old max() did neither.
-                    if (additive) raw[i] = (float)Math.Min(raw[i] + deposit, FullWellElectrons);
-                    else if (raw[i] < deposit) raw[i] = deposit;
-                }
-            }
+            // WHAT ONE EVENT DEPOSITS, and why it is not a fraction of full well.
+            //
+            // A cosmic ray leaves a measured amount of charge, and for these detectors it is
+            // published: WFC3 IHB Sect. 5.4.10, "negligible events of less than 500 e- and a
+            // median of ~1000 e-". Spread along a track of a few pixels that is a mark clearly
+            // above read noise and nowhere near saturation, which is what a raw HST frame
+            // actually looks like. The old full-well fraction put ~53,550 e- in every pixel of
+            // every track, some 350 times the published event total, and turned a real and
+            // correctly-counted population of cosmic rays into a screen of white worms.
+            //
+            // Instruments with no published figure keep the old behaviour rather than
+            // borrowing HST's: a sea-level muon through a different depletion depth is not the
+            // same event, and guessing it here would be inventing a measurement.
+            CosmicRayTracks.Deposit(raw, TextureWidth, TextureHeight, BinningFactor, hits, rng,
+                                    Spec.NativePixelSizeMeters * 1.0e6,
+                                    Spec.CosmicRaySiliconThicknessMicrons, Spec.CosmicRayAngularExponent,
+                                    Spec.CosmicRayElectronsPerEvent, Spec.FullWellElectrons);
         }
 
         // A Poisson deviate, delegated to Core.NoiseSampler so that the implementation lives where a headless

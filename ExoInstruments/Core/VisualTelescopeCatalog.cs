@@ -372,6 +372,15 @@ namespace ExoInstruments.Core
         public double CosmicRayElectronsPerEvent;
 
         /// <summary>
+        /// Silicon depth a cosmic ray crosses, microns, and the exponent n of its incidence angle
+        /// distribution, p(theta) ~ sin(theta) cos^n(theta) (Miles et al. 2021, Eq. 9). Together they
+        /// set each track's projected length, T tan(theta), in native pixels (Core.CosmicRayTracks).
+        /// NaN where either is unpublished, which draws uniform 2 to 13 native pixel tracks instead.
+        /// </summary>
+        public double CosmicRaySiliconThicknessMicrons = double.NaN;
+        public double CosmicRayAngularExponent = double.NaN;
+
+        /// <summary>
         /// How many pixels of the underlying silicon, along one axis, are summed into one pixel of
         /// the format this entry quotes above.
         ///
@@ -1626,6 +1635,11 @@ namespace ExoInstruments.Core
             // and a good illustration of why this belongs per instrument rather than as one
             // global constant.
             CosmicRayEventsPerMinutePerCm2 = 7.7,
+            // The CCID-20's 40 um (DetectorSiliconThicknessMicrons below). Ground muons arrive as
+            // cos^2 of zenith angle (Particle Data Group, Cosmic Rays review) and a flat detector adds
+            // one cosine, so n = 3, with the detector taken as facing the zenith.
+            CosmicRaySiliconThicknessMicrons = 40.0,
+            CosmicRayAngularExponent = 3.0,
 
             // Table 2.9 again, MIT chip 1 at low gain, the 200 kHz imaging mode this entry models
             // throughout. See Core.DetectorLinearity for why the manual's "% RMS" heading is read
@@ -2089,15 +2103,15 @@ namespace ExoInstruments.Core
             ElectronsPerAduAtUnityGain = 1.55,
 
             // Cosmic rays in orbit are not the sea-level muon flux this roster's ground
-            // instruments carry: there is no atmosphere overhead. WFC3 IHB Sect. 5.4.10 gives
-            // the quantity that is actually measured, "the fraction of WFC3 pixels impacted by
-            // cosmic rays varies from 5% to 9% per chip during 1800 sec exposures in SAA-free
-            // orbits", together with the deposition, "negligible events of less than 500 e- and
-            // a median of ~1000 e-". The event RATE below is derived from that impacted-pixel
-            // fraction and this pipeline's own track-length distribution rather than quoted, and
-            // tools/spacecraft-tests asserts that a simulated 1800 s frame lands back inside the
-            // published 5-9 per cent. See TECHNICAL_REFERENCE for the derivation.
-            CosmicRayEventsPerMinutePerCm2 = 110.0,
+            // instruments carry: there is no atmosphere overhead. Miles et al. 2021, ApJ 918, 86,
+            // Table 6, WFC3/UVIS: 1.199 CR/s/cm2 over 12,672 darks. This replaces a rate that was
+            // back-derived from WFC3 IHB Sect. 5.4.10's impacted-pixel fraction ("5% to 9% per chip
+            // during 1800 sec exposures") through track lengths that ignored binning;
+            // tools/spacecraft-tests now checks strike sizes against Miles's Table 4 instead.
+            CosmicRayEventsPerMinutePerCm2 = 1.199 * 60.0,
+            // Miles et al. Table 5 depth, and the Eq. 9 angle distribution fitted to all five HST CCDs.
+            CosmicRaySiliconThicknessMicrons = 15.75,
+            CosmicRayAngularExponent = 2.33,
 
             // HOW MUCH CHARGE ONE EVENT LEAVES, which is a separate measurement from the rate
             // above and was previously not modelled at all: every track was drawn at 0.85 of full
@@ -2374,9 +2388,9 @@ namespace ExoInstruments.Core
             AdcBits = 16,
             ElectronsPerAduAtUnityGain = (2.28 + 2.221 + 2.24 + 2.265) / 4.0,
 
-            // Same orbit as UVIS, so the same rate; see the UVIS entry for the derivation from the
-            // handbook's measured impacted-pixel fraction.
-            CosmicRayEventsPerMinutePerCm2 = 110.0,
+            // Same orbit as UVIS, so the same particle flux: Miles et al. 2021 Table 6's UVIS figure.
+            // No depth is given for HgCdTe there, so tracks keep the fallback lengths.
+            CosmicRayEventsPerMinutePerCm2 = 1.199 * 60.0,
 
             // HOW MUCH CHARGE ONE EVENT LEAVES, which is a separate measurement from the rate
             // above and was previously not modelled at all: every track was drawn at 0.85 of full
@@ -2806,6 +2820,9 @@ namespace ExoInstruments.Core
             // images. Table 4 gives that instrument's own median deposition.
             CosmicRayEventsPerMinutePerCm2 = 1.165 * 60.0,
             CosmicRayElectronsPerEvent = 1998.5,
+            // Table 5 depth and the Eq. 9 angle distribution.
+            CosmicRaySiliconThicknessMicrons = 14.85,
+            CosmicRayAngularExponent = 2.33,
 
             // Tables 5.1 and 5.2. Five of the thirteen the channel carries, on the five positions
             // this pipeline has: the widest broadband as luminance, then B, V and R, then H-alpha.
@@ -2930,6 +2947,9 @@ namespace ExoInstruments.Core
             // Sect. 5.4.10 median the two WFC3 entries already carry, and is not HRC specific.
             CosmicRayEventsPerMinutePerCm2 = 1.013 * 60.0,
             CosmicRayElectronsPerEvent = 1000.0,
+            // Miles et al. Table 5 depth and the Eq. 9 angle distribution.
+            CosmicRaySiliconThicknessMicrons = 14.26,
+            CosmicRayAngularExponent = 2.33,
 
             // Tables 5.1 and 5.2. The five optical positions are the WFC entry's, so the two
             // channels compare directly, and three near-ultraviolet positions are added on top:
@@ -3083,6 +3103,9 @@ namespace ExoInstruments.Core
             // in a 2000 s exposure, against the "3.8%" it states.
             CosmicRayEventsPerMinutePerCm2 = 75.0,
             CosmicRayElectronsPerEvent = 1000.0,
+            // Miles et al. 2021 Table 5 ("~10" um, front-illuminated) and the Eq. 9 angle distribution.
+            CosmicRaySiliconThicknessMicrons = 10.0,
+            CosmicRayAngularExponent = 2.33,
 
             // Tiny Tim 7.5 wfpc2pc1.pup, "WFPC2 CCD Pixel Scattering Function (estimates charge
             // diffusion)". IHB Sect. 5.4 prints a heavier kernel for the same effect, centre 0.635

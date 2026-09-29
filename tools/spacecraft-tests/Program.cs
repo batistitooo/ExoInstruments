@@ -48,7 +48,7 @@ internal static class Program
         Section("9. Frame volume and downlink");
         Telemetry();
 
-        Section("10. Cosmic-ray rate in orbit (WFC3 IHB 5.4.10)");
+        Section("10. Cosmic rays in orbit (Miles et al. 2021)");
         CosmicRays();
 
         Console.WriteLine();
@@ -782,35 +782,67 @@ internal static class Program
 
     private static void CosmicRays()
     {
-        // WFC3 IHB Sect. 5.4.10 publishes the IMPACTED-PIXEL FRACTION, not an event rate: "the
-        // fraction of WFC3 pixels impacted by cosmic rays varies from 5% to 9% per chip during
-        // 1800 sec exposures in SAA-free orbits". The catalogue has to carry an event rate in
-        // events per minute per cm^2, because that is what the pipeline's cosmic-ray generator
-        // takes, so the rate is DERIVED from the published fraction rather than quoted.
-        //
-        // This check runs the derivation in reverse: take the catalogue's rate, apply the
-        // pipeline's own track-length distribution, and confirm the impacted fraction lands back
-        // inside the published 5-9 per cent. If the rate is ever retuned, this is what catches it
-        // drifting away from the measurement it came from.
-        const double eventsPerMinutePerCm2 = 110.0;    // VisualTelescopeCatalog.HubbleWfc3Uvis
+        // The rate is measured rather than derived: Miles et al. 2021 (ApJ 918, 86) Table 6 gives the
+        // WFC3/UVIS particle flux over 12,672 darks. It replaced 110 events/min/cm^2, which had been
+        // fitted to the handbook's impacted-pixel fraction through tracks that ignored binning.
+        const double eventsPerMinutePerCm2 = 1.199 * 60.0;    // VisualTelescopeCatalog.HubbleWfc3Uvis
         const double pixelMeters = UvisPixelMeters;
         const int chipWidth = 4096, chipHeight = 2051;
         const double exposureSeconds = 1800.0;
 
-        // The generator lays each event down as a straight track of a uniformly distributed
-        // length between these bounds (SolarSystemCameraTexture.CosmicRayMinTrackPx/MaxTrackPx).
-        const double minTrackPx = 2.0, maxTrackPx = 14.0;
-        double meanTrackPx = 0.5 * (minTrackPx + maxTrackPx);
+        // Miles et al. Table 4: connected pixels per event in the rejection masks of each CCD's darks,
+        // 25th, 50th and 75th percentiles. The shipped generator, on each detector's Table 5 depth and
+        // the catalogue's own charge per event, must put its median inside that range. A pixel counts
+        // when the strike raises it 5 sigma above a 1000 s dark.
+        //                  name        pitch  depth   e-/event  read  dark e-/s   q25 q50 q75
+        MilesFootprint("ACS/WFC",   15.0, 14.85, 1998.5, 4.70, 0.0161,       6, 9, 20);
+        MilesFootprint("WFC3/UVIS", 15.0, 15.75, 1000.0, 2.95, 7.0 / 3600.0, 6, 9, 46);
+        MilesFootprint("ACS/HRC",   21.0, 14.26, 1000.0, 4.70, 0.0058,       5, 7, 13);
+        MilesFootprint("WFPC2",     15.0, 10.00, 1000.0, 5.24, 0.0045,       4, 6, 10);
 
+        // The handbook's own figure, "5% to 9% per chip during 1800 sec exposures in SAA-free orbits",
+        // is reported rather than asserted: it does not say what threshold makes a pixel impacted, and
+        // Miles's upper quartiles show a long tail of large events this generator does not draw.
         double chipAreaCm2 = (chipWidth * pixelMeters * 100.0) * (chipHeight * pixelMeters * 100.0);
-        double events = eventsPerMinutePerCm2 * chipAreaCm2 * (exposureSeconds / 60.0);
-        double impactedPixels = events * meanTrackPx;
-        double fraction = impactedPixels / ((double)chipWidth * chipHeight);
-
+        int events = (int)Math.Round(eventsPerMinutePerCm2 * chipAreaCm2 * (exposureSeconds / 60.0));
+        var chip = new float[chipWidth * chipHeight];
+        CosmicRayTracks.Deposit(chip, chipWidth, chipHeight, 1, events, new Pcg32(1800, Pcg32.StreamCosmicRays),
+                                15.0, 15.75, MilesAngularExponent, 1000.0, 63000.0);
+        double chipSigma = Math.Sqrt(2.95 * 2.95 + 7.0 / 3600.0 * exposureSeconds);
+        double fraction = CountAbove(chip, 5.0 * chipSigma) / (double)chip.Length;
         Console.WriteLine($"    chip area {chipAreaCm2:F1} cm^2, {events:N0} events in {exposureSeconds:F0} s, "
-                        + $"mean track {meanTrackPx:F0} px");
-        Check("impacted-pixel fraction lands in the published 5-9 per cent",
-              fraction >= 0.05 && fraction <= 0.09, $"{fraction:P1}");
+                        + $"{fraction:P1} of pixels 5 sigma above the dark (handbook: 5% to 9%)");
+
+        // BINNING. A strike crosses the same silicon whatever the readout does with it. 184.66 s at 4x4
+        // is the real ACS/WFC frame this was found on, where tracks drawn in binned pixels touched 7.4
+        // of them per event. Miles's median 9-pixel (3x3) footprint spans 1.5 bins a side on a 4x4
+        // grid, so 2.25 binned pixels, and anything from 1.5 to 3 is a strike of the published size.
+        const double acsSeconds = 184.66;
+        const int acsWidth = 4096, acsHeight = 2 * 2048 + 50;
+        double acsAreaCm2 = (acsWidth * 15.0e-4) * (acsHeight * 15.0e-4);
+        int acsEvents = (int)Math.Round(1.165 * acsAreaCm2 * acsSeconds);
+        double[] perEvent = new double[5], chargePerEvent = new double[5];
+        for (int bin = 1; bin <= 4; bin++)
+        {
+            int w = acsWidth / bin, h = acsHeight / bin;
+            var frame = new float[w * h];
+            CosmicRayTracks.Deposit(frame, w, h, bin, acsEvents, new Pcg32(18466, Pcg32.StreamCosmicRays),
+                                    15.0, 14.85, MilesAngularExponent, 1998.5, 77400.0);
+            double sigma = Math.Sqrt(4.70 * 4.70 + 0.0161 * bin * bin * acsSeconds);
+            perEvent[bin] = CountAbove(frame, 5.0 * sigma) / (double)acsEvents;
+            double total = 0.0;
+            foreach (float v in frame) total += v;
+            chargePerEvent[bin] = total / acsEvents;
+        }
+        Console.WriteLine($"    ACS/WFC {acsSeconds} s, {acsEvents:N0} events: binned pixels per event "
+                        + $"{perEvent[1]:F2} / {perEvent[2]:F2} / {perEvent[3]:F2} / {perEvent[4]:F2} at 1x1 to 4x4");
+        Check("a 4x4 ACS/WFC frame touches 1.5 to 3 binned pixels per event",
+              perEvent[4] >= 1.5 && perEvent[4] <= 3.0, $"{perEvent[4]:F2}");
+        double spread = 0.0;
+        for (int bin = 2; bin <= 4; bin++)
+            spread = Math.Max(spread, Math.Abs(chargePerEvent[bin] / chargePerEvent[1] - 1.0));
+        Check("binning moves a strike's charge without changing it",
+              spread < 0.005, $"{chargePerEvent[1]:F0} e- per event at 1x1, worst binning off by {spread:P2}");
 
         // And it is two orders of magnitude above the sea-level muon flux the ground instruments
         // in this roster carry, which is the whole reason it is a per-instrument field.
@@ -844,5 +876,38 @@ internal static class Program
         if (!ok) failures++;
         Console.WriteLine($"  [{(ok ? "OK  " : "FAIL")}] {what}"
                         + (string.IsNullOrEmpty(detail) ? "" : $": {detail}"));
+    }
+
+    // Miles et al. 2021 Eq. 9, fitted to all five HST CCDs.
+    private const double MilesAngularExponent = 2.33;
+
+    // Median native footprint of single strikes on one detector, against Miles et al. Table 4.
+    private static void MilesFootprint(string name, double pitchMicrons, double depthMicrons, double electrons,
+                                       double readNoise, double darkPerSecond, int q25, int q50, int q75)
+    {
+        const int side = 256, strikes = 2000;
+        double threshold = 5.0 * Math.Sqrt(readNoise * readNoise + darkPerSecond * 1000.0);
+        var frame = new float[side * side];
+        var rng = new Pcg32(9, Pcg32.StreamCosmicRays);
+        var sizes = new int[strikes];
+        for (int k = 0; k < strikes; k++)
+        {
+            Array.Clear(frame, 0, frame.Length);
+            CosmicRayTracks.Deposit(frame, side, side, 1, 1, rng, pitchMicrons, depthMicrons,
+                                    MilesAngularExponent, electrons, 1.0e6);
+            sizes[k] = CountAbove(frame, threshold);
+        }
+        Array.Sort(sizes);
+        int median = sizes[strikes / 2];
+        Check($"{name}: median strike inside Miles et al.'s quartiles",
+              median >= q25 && median <= q75,
+              $"{median} px ({sizes[strikes / 4]} to {sizes[3 * strikes / 4]}) against {q50} ({q25} to {q75})");
+    }
+
+    private static int CountAbove(float[] frame, double threshold)
+    {
+        int n = 0;
+        foreach (float v in frame) if (v > threshold) n++;
+        return n;
     }
 }
