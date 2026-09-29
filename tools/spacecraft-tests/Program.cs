@@ -55,6 +55,9 @@ internal static class Program
         Section("11. Measured pointing, and no flat square around stars");
         PointingSmear();
 
+        Section("12. A saturated star's halo does not stop at the kernel");
+        FarWingHalo();
+
         Console.WriteLine();
         Console.WriteLine($"{checks - failures}/{checks} checks passed.");
         Environment.Exit(failures == 0 ? 0 : 1);
@@ -1104,6 +1107,84 @@ internal static class Program
         double s = 0.0;
         for (int i = 0; i < n; i++) s += Math.Exp(-0.5 * (i - c) * (double)(i - c) / (sigma * sigma));
         return s / (sigma * Math.Sqrt(2.0 * Math.PI));
+    }
+
+    // ------------------------------------------------------------------ 12
+
+    private static void FarWingHalo()
+    {
+        // The kernel stops at 128 px. It used to be cut there, so a heavily saturated star carried a grey disc
+        // that vanished within a pixel. Its terms now roll off and OpticalPsf.FarWing carries on across the frame.
+        const double acsBin4 = 0.2, lambda = 606e-9;
+        float[] kernel = OpticalPsf.BuildKernel(acsBin4, HstApertureMeters, HstObstruction, lambda, 0.0, 0.0,
+                                                HstVaneCount, HstVaneWidthMeters, 0.0, HstPads,
+                                                out int radius, out OpticalPsf.FarWing wing);
+        Check("the kernel hands its edge to a far wing", wing != null,
+              wing != null ? $"from {wing.StartPx:F0} px, {wing.Energy:P2} of the flux" : "none");
+        if (wing == null) return;
+        double kernelSum = 0.0;
+        foreach (float v in kernel) kernelSum += v;
+        Near("kernel and wing together hold the whole source", kernelSum + wing.Energy, 1.0, 1e-4, "");
+        Near("past the kernel the wing falls as theta^-3",
+             wing.AtPixelRadius(2 * radius) / wing.AtPixelRadius(4 * radius), 8.0, 0.4, "");
+
+        // One saturated star on an ACS/WFC frame binned 4x4, through the kernel and then the wing across the frame.
+        const int w = 1024, h = 1036, cx = 512, cy = 518;
+        var core = new float[w * h];
+        core[cy * w + cx] = 1f;
+        var wide = (float[])core.Clone();
+        FourierConvolution.Convolve(core, w, h, kernel, radius);
+        FourierConvolution.RadialKernelSpectrum spectrum =
+            FourierConvolution.RadialKernelSpectrum.BuildBlocked(w, h, wing.AtPixelRadius, 2048L * 2048L, 8);
+        spectrum.Apply(wide, w, h);
+        var frame = new float[w * h];
+        double total = 0.0;
+        for (int i = 0; i < frame.Length; i++) { frame[i] = core[i] + wide[i]; total += frame[i]; }
+
+        double inside = RingMedian(frame, w, h, cx, cy, radius - 4), outside = RingMedian(frame, w, h, cx, cy, radius + 4);
+        double falling = Math.Pow((radius - 4.0) / (radius + 4.0), 3.0);
+        Console.WriteLine($"    kernel alone: {RingMedian(core, w, h, cx, cy, radius - 4):E2} inside its edge, "
+                        + $"{RingMedian(core, w, h, cx, cy, radius + 4):E2} outside");
+        Near("across the kernel's edge the halo keeps falling as theta^-3", outside / inside, falling, 0.25 * falling, "");
+        double far = RingMedian(frame, w, h, cx, cy, 2 * radius);
+        Check("and at twice the kernel's radius it is still there", far > 0.5 * wing.AtPixelRadius(2 * radius),
+              $"{far:E2} against {wing.AtPixelRadius(2 * radius):E2} from the wing alone");
+        Check("the frame holds the star, less only what falls past its edge",
+              total <= 1.0 + 1e-4 && total >= 1.0 - wing.Energy, $"{total:F5}");
+
+        // On the ground the seeing term has its own, shorter reach, and hands over there. An 8.2 m under 0.72"
+        // seeing at 0.25"/px: the halo must fall smoothly through both hand-overs.
+        float[] ground = OpticalPsf.BuildKernel(0.25, 8.2, 0.14, 650e-9, 0.72, 0.0, 4, 0.05, 0.0, null,
+                                                out int groundRadius, out OpticalPsf.FarWing groundWing);
+        Check("a seeing-limited kernel hands over too", groundWing != null,
+              groundWing != null ? $"from {groundWing.StartPx:F0} px to {groundWing.EndPx:F0} px" : "none");
+        if (groundWing == null) return;
+        double worstRise = 0.0, previous = double.NaN;
+        for (double r = 0.5 * groundWing.StartPx; r <= Math.Min(1.3 * groundWing.EndPx, groundRadius + 40); r += 2.0)
+        {
+            double v = (r <= groundRadius ? RingMedian(ground, 2 * groundRadius + 1, 2 * groundRadius + 1,
+                                                        groundRadius, groundRadius, r) : 0.0)
+                     + groundWing.AtPixelRadius(r);
+            if (previous > 0.0) worstRise = Math.Max(worstRise, v / previous);
+            previous = v;
+        }
+        Check("and its halo never rises on the way out", worstRise < 1.02, $"worst step outward x{worstRise:F3}");
+    }
+
+    // Median of the pixels whose centres lie within half a pixel of radius r: the diffraction spikes drop out.
+    private static double RingMedian(float[] image, int w, int h, int cx, int cy, double r)
+    {
+        var values = new List<double>();
+        int reach = (int)Math.Ceiling(r + 1.0);
+        for (int y = Math.Max(0, cy - reach); y <= Math.Min(h - 1, cy + reach); y++)
+            for (int x = Math.Max(0, cx - reach); x <= Math.Min(w - 1, cx + reach); x++)
+            {
+                double d = Math.Sqrt((double)(x - cx) * (x - cx) + (double)(y - cy) * (y - cy));
+                if (Math.Abs(d - r) < 0.5) values.Add(image[y * w + x]);
+            }
+        if (values.Count == 0) return 0.0;
+        values.Sort();
+        return values[values.Count / 2];
     }
 
     // ------------------------------------------------------------------ helpers

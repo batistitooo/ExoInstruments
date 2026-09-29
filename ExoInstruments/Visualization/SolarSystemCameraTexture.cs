@@ -841,6 +841,12 @@ namespace ExoInstruments.Visualization
         // Full-frame halo spectrum, cached with the kernels: it costs a transform to prepare and a stacking
         // batch would otherwise pay for it once per sub.
         private FourierConvolution.RadialKernelSpectrum haloSpectrum;
+        // The PSF past its kernel (OpticalPsf.FarWing), cached with the kernels. Inside haloSpectrum on an
+        // adaptive-optics instrument; otherwise its own spectrum, built the first time a frame is bright enough.
+        private OpticalPsf.FarWing psfCacheFarWing;
+        private FourierConvolution.RadialKernelSpectrum farWingSpectrum;
+        // Below this many electrons in any pixel the far wing is left off and the core keeps its light.
+        private const double FarWingVisibleElectrons = 0.01;
         // Largest pixel block the halo spectrum may be built on when the frame is too large to pad.
         private const int MaxHaloBlockPx = 8;
         private int haloSpectrumWidth;
@@ -4460,18 +4466,22 @@ namespace ExoInstruments.Visualization
                     ? BuildSpaceSubBands(inputs, wavelength, kernelPointingFwhm)
                     : BuildSubBands(inputs, wavelength);
 
-                // The monochromatic fallback still carries the pointing; it used to drop it.
+                // The monochromatic fallback still carries the pointing; it used to drop it. Both hand the PSF
+                // past the kernel to a far wing, so a saturated star's halo does not stop at the kernel's edge.
+                OpticalPsf.FarWing farWing;
                 psfCacheCore = subBands != null
                     ? OpticalPsf.BuildChromaticKernel(
                         inputs.PlateScaleArcsec, PupilApertureMeters, PupilObstructionFraction,
                         atmosphericFwhm, wavelength, inputs.DefocusDiscRadiusPx,
                         PupilVaneCount, PupilVaneWidthMeters, Spec.PrimaryMirrorPads,
-                        subBands, out psfCacheCoreRadius)
+                        subBands, out psfCacheCoreRadius, out farWing)
                     : OpticalPsf.BuildKernel(
                         inputs.PlateScaleArcsec, PupilApertureMeters, PupilObstructionFraction,
                         wavelength, atmosphericFwhm, inputs.DefocusDiscRadiusPx,
                         PupilVaneCount, PupilVaneWidthMeters, kernelPointingFwhm,
-                        Spec.PrimaryMirrorPads, out psfCacheCoreRadius);
+                        Spec.PrimaryMirrorPads, out psfCacheCoreRadius, out farWing);
+                psfCacheFarWing = farWing;
+                farWingSpectrum = null;
 
                 psfCacheFrameSmearSigmaPx = smearAcrossFrame
                     ? pointingFwhm / (2.0 * Math.Sqrt(2.0 * Math.Log(2.0))) / inputs.PlateScaleArcsec
@@ -4503,8 +4513,13 @@ namespace ExoInstruments.Visualization
                     // A frame too large to pad takes the halo on blocks of a few pixels: it is hundreds of
                     // pixels wide and loses nothing to them, where the bounded kernel below cut it into a
                     // near-flat 513 px square (SPHERE unbinned).
+                    // The core's far wing rides in the same spectrum, weighted as the core is.
+                    float haloWeight = 1f - psfCacheCoreWeight, wingWeight = psfCacheCoreWeight;
+                    OpticalPsf.FarWing coreWing = psfCacheFarWing;
                     haloSpectrum = FourierConvolution.RadialKernelSpectrum.BuildBlocked(
-                        TextureWidth, TextureHeight, table.AtPixelRadius, MaxOtfTransformCells, MaxHaloBlockPx);
+                        TextureWidth, TextureHeight,
+                        r => haloWeight * table.AtPixelRadius(r) + (coreWing != null ? wingWeight * coreWing.AtPixelRadius(r) : 0.0),
+                        MaxOtfTransformCells, MaxHaloBlockPx);
 
                     // Bounded fallback, for a frame too large to pad for the above.
                     if (haloSpectrum == null)
@@ -4540,7 +4555,9 @@ namespace ExoInstruments.Visualization
                 : RawDispersionSmearArcsec(inputs);
             LastZenithDistanceDeg = inputs.ZenithDistanceDeg;
             LastHaloSpannedFrame = haloSpectrum != null;
-            LastHaloEnclosedFraction = haloSpectrum != null ? haloSpectrum.EnclosedFraction : 0.0;
+            // The spectrum is weighted and carries the core's far wing, so its sum is taken against what it should hold.
+            double haloShare = (1.0 - psfCacheCoreWeight) + psfCacheCoreWeight * (psfCacheFarWing != null ? psfCacheFarWing.Energy : 0.0);
+            LastHaloEnclosedFraction = haloSpectrum != null ? haloSpectrum.EnclosedFraction / Math.Max(1e-12, haloShare) : 0.0;
             LastAppliedBlurRadiusPx = psfCacheCoreRadius;
             LastAtmosphericFwhmArcsec = atmosphericFwhm;
             LastDiffractionFwhmArcsec = psfCacheDiffractionFwhm;
@@ -5694,18 +5711,38 @@ namespace ExoInstruments.Visualization
             if (kernel == null || radius < 1) return;
 
             int n = plane.Length;
-            bool hasHalo = coreWeight < 0.999f
-                        && (haloSpectrum != null || (haloKernel != null && haloRadius >= 1));
+            bool hasAo = coreWeight < 0.999f;
+            // The halo spectrum carries its own weight and the core's far wing; the bounded halo kernel carries neither.
+            bool haloFromSpectrum = hasAo && haloSpectrum != null;
+            bool haloFromKernel = hasAo && haloSpectrum == null && haloKernel != null && haloRadius >= 1;
+
+            // Without adaptive optics the far wing goes on its own, and only where it could show at all.
+            OpticalPsf.FarWing wing = psfCacheFarWing;
+            bool wingAlone = false;
+            if (wing != null && !hasAo)
+            {
+                double total = 0.0;
+                for (int i = 0; i < n; i++) total += plane[i];
+                if (total * wing.PeakPerPixel >= FarWingVisibleElectrons)
+                {
+                    if (farWingSpectrum == null)
+                        farWingSpectrum = FourierConvolution.RadialKernelSpectrum.BuildBlocked(
+                            TextureWidth, TextureHeight, wing.AtPixelRadius, MaxOtfTransformCells, MaxHaloBlockPx);
+                    wingAlone = farWingSpectrum != null;
+                }
+            }
+            // A wing left off gives its light back to the core, which is the old unit-sum kernel.
+            float coreScale = wing != null && !haloFromSpectrum && !wingAlone ? (float)(1.0 / (1.0 - wing.Energy)) : 1f;
 
             // Convolution is linear, so a PSF that is the sum of two components can be applied as
             // the weighted sum of two convolutions, exactly equivalent to convolving once with
             // the combined kernel, but it lets each component be sized to its own scale instead
             // of forcing the compact core to carry the halo's enormous support.
-            float[] haloPlane = null;
-            if (hasHalo)
+            float[] widePlane = null;
+            if (haloFromSpectrum || haloFromKernel || wingAlone)
             {
-                haloPlane = EnsurePassScratch(n);
-                Array.Copy(plane, haloPlane, n);
+                widePlane = EnsurePassScratch(n);
+                Array.Copy(plane, widePlane, n);
 
                 // The halo goes in as a kernel spanning the whole frame, which is the only support
                 // at which it can stop without leaving a step: its theta^(-11/3) wings are still
@@ -5713,19 +5750,19 @@ namespace ExoInstruments.Visualization
                 // sensor pixels can span, it truncates nothing that could have been detected,
                 // and the square that used to appear around bright stars on SPHERE was exactly
                 // that step. See MaxHaloKernelRadiusPx for the measurements.
-                if (haloSpectrum == null)
-                    FourierConvolution.Convolve(haloPlane, TextureWidth, TextureHeight, haloKernel, haloRadius);
-                else
-                    haloSpectrum.Apply(haloPlane, TextureWidth, TextureHeight);
+                if (haloFromSpectrum) haloSpectrum.Apply(widePlane, TextureWidth, TextureHeight);
+                else if (haloFromKernel) FourierConvolution.Convolve(widePlane, TextureWidth, TextureHeight, haloKernel, haloRadius);
+                else farWingSpectrum.Apply(widePlane, TextureWidth, TextureHeight);
             }
 
             FourierConvolution.Convolve(plane, TextureWidth, TextureHeight, kernel, radius);
 
-            if (hasHalo)
-            {
-                for (int i = 0; i < n; i++)
-                    plane[i] = coreWeight * plane[i] + (1f - coreWeight) * haloPlane[i];
-            }
+            float core = coreWeight * coreScale;
+            float wide = haloFromKernel ? 1f - coreWeight : 1f;
+            if (widePlane != null)
+                for (int i = 0; i < n; i++) plane[i] = core * plane[i] + wide * widePlane[i];
+            else if (core != 1f)
+                for (int i = 0; i < n; i++) plane[i] *= core;
         }
 
         // Sky-glow from the home body's moons, in "1.0 = full Mün at zenith, 30 deg away" units. Uses live 3D

@@ -527,6 +527,30 @@ namespace ExoInstruments.Core
             int radiusBudgetPx,
             out int radiusPx)
         {
+            double[] raw = BuildKernelRaw(plateScaleArcsecPerPixel, apertureMeters, obstructionRatio, wavelengthMeters,
+                                          atmosphericFwhmArcsec, defocusDiscRadiusPx, vaneCount, vaneWidthMeters,
+                                          gaussianFwhmArcsec, pads, radiusBudgetPx, out radiusPx);
+            return raw == null ? null : Normalise(raw, radiusPx);
+        }
+
+        // The kernel as built, before its edge is decided and before it is scaled to unit sum. With rollOff,
+        // the diffraction and seeing terms each roll off over their own outer quarter, for a far wing to take
+        // over where they do, and rollOff records where that is.
+        private static double[] BuildKernelRaw(
+            double plateScaleArcsecPerPixel,
+            double apertureMeters,
+            double obstructionRatio,
+            double wavelengthMeters,
+            double atmosphericFwhmArcsec,
+            double defocusDiscRadiusPx,
+            int vaneCount,
+            double vaneWidthMeters,
+            double gaussianFwhmArcsec,
+            PupilPad[] pads,
+            int radiusBudgetPx,
+            out int radiusPx,
+            RollOff rollOff = null)
+        {
             radiusPx = 0;
             if (plateScaleArcsecPerPixel <= 0.0 || apertureMeters <= 0.0 || wavelengthMeters <= 0.0)
                 return null;
@@ -621,6 +645,12 @@ namespace ExoInstruments.Core
                 acc = SampleRadial(accR, plateScaleArcsecPerPixel,
                     theta => AiryIntensity(theta, apertureMeters, obstructionRatio, wavelengthMeters));
             }
+            if (rollOff != null)
+            {
+                RollOffInPlace(acc, accR);
+                rollOff.DiffractionStartPx = TaperStartFraction * accR / super;
+                rollOff.DiffractionEndPx = (double)accR / super;
+            }
 
             // Component 2: atmosphere. The effects act in series along the light path, so they
             // compose by convolution, not by blending profiles or summing widths in quadrature.
@@ -636,6 +666,12 @@ namespace ExoInstruments.Core
                 double r0 = FriedParameterMeters(atmFwhm, wavelengthMeters);
                 double[] atm = SampleRadial(atmR, plateScaleArcsecPerPixel,
                     theta => AtmosphericIntensity(theta, r0, wavelengthMeters));
+                if (rollOff != null)
+                {
+                    RollOffInPlace(atm, atmR);
+                    rollOff.SeeingStartPx = TaperStartFraction * atmR / super;
+                    rollOff.SeeingEndPx = (double)atmR / super;
+                }
 
                 int outR = Math.Min(radiusBudgetPx, accR + atmR);
                 acc = Convolve(acc, accR, atm, atmR, outR);
@@ -683,7 +719,7 @@ namespace ExoInstruments.Core
             }
 
             radiusPx = accR;
-            return Normalise(acc, accR);
+            return acc;
         }
 
         // Target sub-samples across the delivered FWHM. Five resolves a profile whose shape is this smooth;
@@ -857,6 +893,86 @@ namespace ExoInstruments.Core
             IList<ChromaticSubBand> subBands,
             out int radiusPx)
         {
+            double[] acc = AccumulateChromatic(plateScaleArcsecPerPixel, apertureMeters, obstructionRatio,
+                                               atmosphericFwhmArcsecAtReference, referenceWavelengthMeters,
+                                               defocusDiscRadiusPx, vaneCount, vaneWidthMeters, pads, subBands,
+                                               false, null, out radiusPx);
+            return acc == null ? null : Normalise(acc, radiusPx);
+        }
+
+        /// <summary>
+        /// As above, with the PSF's far wing split out: the diffraction and seeing terms each roll off over
+        /// their own outer quarter, the kernel carries 1 - farWing.Energy of the flux, and farWing carries the
+        /// rest across the frame. Null farWing, and the kernel above, if the wing cannot be modelled.
+        /// </summary>
+        public static float[] BuildChromaticKernel(
+            double plateScaleArcsecPerPixel,
+            double apertureMeters,
+            double obstructionRatio,
+            double atmosphericFwhmArcsecAtReference,
+            double referenceWavelengthMeters,
+            double defocusDiscRadiusPx,
+            int vaneCount,
+            double vaneWidthMeters,
+            PupilPad[] pads,
+            IList<ChromaticSubBand> subBands,
+            out int radiusPx,
+            out FarWing farWing)
+        {
+            var bands = new List<FarWing.Band>();
+            double[] acc = AccumulateChromatic(plateScaleArcsecPerPixel, apertureMeters, obstructionRatio,
+                                               atmosphericFwhmArcsecAtReference, referenceWavelengthMeters,
+                                               defocusDiscRadiusPx, vaneCount, vaneWidthMeters, pads, subBands,
+                                               true, bands, out radiusPx);
+            farWing = null;
+            return acc == null ? null
+                : HandOverToFarWing(acc, radiusPx, plateScaleArcsecPerPixel, apertureMeters, obstructionRatio,
+                                    pads, bands, out farWing);
+        }
+
+        /// <summary>As BuildKernel, with the far wing split out as BuildChromaticKernel's wing variant does.</summary>
+        public static float[] BuildKernel(
+            double plateScaleArcsecPerPixel,
+            double apertureMeters,
+            double obstructionRatio,
+            double wavelengthMeters,
+            double atmosphericFwhmArcsec,
+            double defocusDiscRadiusPx,
+            int vaneCount,
+            double vaneWidthMeters,
+            double gaussianFwhmArcsec,
+            PupilPad[] pads,
+            out int radiusPx,
+            out FarWing farWing)
+        {
+            farWing = null;
+            var rollOff = new RollOff();
+            double[] raw = BuildKernelRaw(plateScaleArcsecPerPixel, apertureMeters, obstructionRatio, wavelengthMeters,
+                                          atmosphericFwhmArcsec, defocusDiscRadiusPx, vaneCount, vaneWidthMeters,
+                                          gaussianFwhmArcsec, pads, MaxKernelRadiusPx, out radiusPx, rollOff);
+            if (raw == null) return null;
+            var bands = new List<FarWing.Band> { rollOff.Band(wavelengthMeters, 1.0, atmosphericFwhmArcsec) };
+            return HandOverToFarWing(raw, radiusPx, plateScaleArcsecPerPixel, apertureMeters, obstructionRatio,
+                                     pads, bands, out farWing);
+        }
+
+        // The sub-bands summed with their weights and offsets, before the edge is decided. With untrimmedBands
+        // each band enters at unit sum with its edge untouched, and its wing parameters go into wingBands.
+        private static double[] AccumulateChromatic(
+            double plateScaleArcsecPerPixel,
+            double apertureMeters,
+            double obstructionRatio,
+            double atmosphericFwhmArcsecAtReference,
+            double referenceWavelengthMeters,
+            double defocusDiscRadiusPx,
+            int vaneCount,
+            double vaneWidthMeters,
+            PupilPad[] pads,
+            IList<ChromaticSubBand> subBands,
+            bool untrimmedBands,
+            List<FarWing.Band> wingBands,
+            out int radiusPx)
+        {
             radiusPx = 0;
             if (subBands == null || subBands.Count == 0) return null;
             if (plateScaleArcsecPerPixel <= 0.0 || apertureMeters <= 0.0) return null;
@@ -880,6 +996,8 @@ namespace ExoInstruments.Core
             // airmass follows the sky.
             var bandKernels = new float[subBands.Count][];
             var bandRadii = new int[subBands.Count];
+            var bandFwhm = new double[subBands.Count];
+            var bandRollOff = new RollOff[subBands.Count];
 
             Action<int> buildBand = i =>
             {
@@ -893,10 +1011,17 @@ namespace ExoInstruments.Core
                       * Math.Pow(band.WavelengthMeters / referenceWavelengthMeters, -0.2)
                     : atmosphericFwhmArcsecAtReference;
 
-                bandKernels[i] = BuildKernel(plateScaleArcsecPerPixel, apertureMeters, obstructionRatio,
+                bandFwhm[i] = fwhm;
+                if (untrimmedBands) bandRollOff[i] = new RollOff();
+                bandKernels[i] = untrimmedBands
+                    ? UnitSum(BuildKernelRaw(plateScaleArcsecPerPixel, apertureMeters, obstructionRatio,
                                              band.WavelengthMeters, fwhm, defocusDiscRadiusPx,
                                              vaneCount, vaneWidthMeters, band.GaussianFwhmArcsec,
-                                             pads, out bandRadii[i]);
+                                             pads, MaxKernelRadiusPx, out bandRadii[i], bandRollOff[i]))
+                    : BuildKernel(plateScaleArcsecPerPixel, apertureMeters, obstructionRatio,
+                                  band.WavelengthMeters, fwhm, defocusDiscRadiusPx,
+                                  vaneCount, vaneWidthMeters, band.GaussianFwhmArcsec,
+                                  pads, out bandRadii[i]);
             };
 
             if (subBands.Count > 1 && ParallelWork.MaxWorkers > 1)
@@ -915,6 +1040,8 @@ namespace ExoInstruments.Core
                 kernels.Add(bandKernels[i]);
                 radii.Add(bandRadii[i]);
                 used.Add(band);
+                if (wingBands != null && bandRollOff[i] != null)
+                    wingBands.Add(bandRollOff[i].Band(band.WavelengthMeters, band.Weight / totalWeight, bandFwhm[i]));
 
                 int reach = bandRadii[i] + (int)Math.Ceiling(Math.Sqrt(band.OffsetX * band.OffsetX
                                                                     + band.OffsetY * band.OffsetY));
@@ -963,7 +1090,18 @@ namespace ExoInstruments.Core
             }
 
             radiusPx = maxRadius;
-            return Normalise(acc, maxRadius);
+            return acc;
+        }
+
+        private static float[] UnitSum(double[] kernel)
+        {
+            if (kernel == null) return null;
+            double sum = 0.0;
+            foreach (double v in kernel) sum += v;
+            var result = new float[kernel.Length];
+            if (!(sum > 0.0)) { result[kernel.Length / 2] = 1f; return result; }
+            for (int i = 0; i < kernel.Length; i++) result[i] = (float)(kernel[i] / sum);
+            return result;
         }
 
         private static void Accumulate(double[] acc, int size, int radius, int dx, int dy, double v)
@@ -1633,7 +1771,7 @@ namespace ExoInstruments.Core
         private static float[] Taper(double[] kernel, int radius)
         {
             int size = 2 * radius + 1;
-            double start = TaperStartFraction * radius, width = radius - start;
+            double start = TaperStartFraction * radius;
             var weighted = new double[size * size];
             double sum = 0.0;
             for (int dy = -radius; dy <= radius; dy++)
@@ -1641,9 +1779,8 @@ namespace ExoInstruments.Core
                 for (int dx = -radius; dx <= radius; dx++)
                 {
                     double r = Math.Sqrt((double)dx * dx + (double)dy * dy);
-                    double w = r <= start ? 1.0 : r >= radius ? 0.0 : 0.5 * (1.0 + Math.Cos(Math.PI * (r - start) / width));
                     int i = (dy + radius) * size + dx + radius;
-                    weighted[i] = kernel[i] * w;
+                    weighted[i] = kernel[i] * TaperWeight(r, start, radius);
                     sum += weighted[i];
                 }
             }
@@ -1651,6 +1788,263 @@ namespace ExoInstruments.Core
             if (!(sum > 0.0)) { result[radius * size + radius] = 1f; return result; }
             for (int i = 0; i < result.Length; i++) result[i] = (float)(weighted[i] / sum);
             return result;
+        }
+
+        // 1 inside start, a cosine down to 0 at end, 0 beyond.
+        private static double TaperWeight(double r, double start, double end)
+            => r <= start ? 1.0 : r >= end ? 0.0 : 0.5 * (1.0 + Math.Cos(Math.PI * (r - start) / (end - start)));
+
+        // Hands what the rolled-off components gave up to a far wing that carries on across the frame. The kernel
+        // keeps 1 - farWing.Energy of the flux. Without a wing, the kernel with its edge treated as before.
+        private static float[] HandOverToFarWing(double[] kernel, int radius, double plateScaleArcsecPerPixel,
+                                                 double apertureMeters, double obstructionRatio, PupilPad[] pads,
+                                                 List<FarWing.Band> bands, out FarWing farWing)
+        {
+            farWing = FarWing.Create(plateScaleArcsecPerPixel, apertureMeters, obstructionRatio, pads, bands);
+            if (farWing == null) return Normalise(kernel, radius);
+            double sum = 0.0;
+            foreach (double v in kernel) sum += v;
+            if (!(sum > 0.0)) { farWing = null; return Normalise(kernel, radius); }
+            double scale = (1.0 - farWing.Energy) / sum;
+            var result = new float[kernel.Length];
+            for (int i = 0; i < kernel.Length; i++) result[i] = (float)(kernel[i] * scale);
+            return result;
+        }
+
+        // Multiplies a kernel by the cosine roll-off over its outer quarter.
+        private static void RollOffInPlace(double[] kernel, int radius)
+        {
+            int size = 2 * radius + 1;
+            double start = TaperStartFraction * radius;
+            for (int dy = -radius; dy <= radius; dy++)
+                for (int dx = -radius; dx <= radius; dx++)
+                    kernel[(dy + radius) * size + dx + radius] *= TaperWeight(Math.Sqrt((double)dx * dx + (double)dy * dy), start, radius);
+        }
+
+        // Where a kernel's diffraction and seeing terms were rolled off, in output pixels. Zero end: not rolled off.
+        private sealed class RollOff
+        {
+            public double DiffractionStartPx, DiffractionEndPx, SeeingStartPx, SeeingEndPx;
+
+            public FarWing.Band Band(double wavelengthMeters, double weight, double seeingFwhmArcsec)
+                => new FarWing.Band(wavelengthMeters, weight, seeingFwhmArcsec,
+                                    DiffractionStartPx, DiffractionEndPx, SeeingStartPx, SeeingEndPx);
+        }
+
+        // ---------------------------------------------------------------- the PSF beyond its kernel
+
+        /// <summary>
+        /// The part of a PSF its kernel cannot hold. The kernel's diffraction and seeing terms each roll off
+        /// over their own outer quarter; this takes over where they do and continues to any lag, applied across
+        /// the frame (FourierConvolution.RadialKernelSpectrum), so a saturated star's halo fades out instead of
+        /// stopping where the kernel does.
+        ///
+        /// At those radii the compact terms (core, Gaussian, defocus disc) are points, so each wing stands alone:
+        ///   * diffraction, averaged over its rings: lambda L / (4 pi^3 A theta^3) for a pupil of open area A
+        ///     whose circular edges (primary, secondary, pads) have total length L. For a clear disc this is the
+        ///     Airy pattern's 4 / (pi x^3). Spider vanes are left out: their light goes into the spikes.
+        ///   * the Kolmogorov seeing profile, by the same quadrature the kernel uses out to where it is trusted,
+        ///     then its theta^(-11/3) wing.
+        /// Values are fractions of the source's flux per pixel.
+        /// </summary>
+        public sealed class FarWing
+        {
+            /// <summary>One sub-band: wavelength, photon weight, seeing FWHM, and where its kernel terms rolled off.</summary>
+            public struct Band
+            {
+                public readonly double WavelengthMeters;
+                public readonly double Weight;
+                public readonly double SeeingFwhmArcsec;
+                public readonly double DiffractionStartPx, DiffractionEndPx;
+                public readonly double SeeingStartPx, SeeingEndPx;
+
+                public Band(double wavelengthMeters, double weight, double seeingFwhmArcsec,
+                            double diffractionStartPx, double diffractionEndPx,
+                            double seeingStartPx, double seeingEndPx)
+                {
+                    WavelengthMeters = wavelengthMeters;
+                    Weight = weight;
+                    SeeingFwhmArcsec = seeingFwhmArcsec;
+                    DiffractionStartPx = diffractionStartPx;
+                    DiffractionEndPx = diffractionEndPx;
+                    SeeingStartPx = seeingStartPx;
+                    SeeingEndPx = seeingEndPx;
+                }
+            }
+
+            // The seeing quadrature is trusted to this many FWHM (inside its step cap); its power law takes over there.
+            private const double SeeingQuadratureFwhm = 30.0;
+            private const int SeeingSamples = 256;
+            private const double SeeingWingIndex = -11.0 / 3.0;
+
+            /// <summary>Innermost radius, in pixels, where the wing starts to rise.</summary>
+            public double StartPx { get; private set; } = double.PositiveInfinity;
+
+            /// <summary>Outermost radius where a kernel term finished rolling off.</summary>
+            public double EndPx { get; private set; }
+
+            /// <summary>Fraction of the source's flux the wing carries, out to any radius.</summary>
+            public double Energy { get; private set; }
+
+            /// <summary>Largest share of the source's flux the wing puts in one pixel.</summary>
+            public double PeakPerPixel { get; private set; }
+
+            // Diffraction, one term per roll-off: coefficient / r^3 once past it.
+            private readonly List<double> diffCoefficient = new List<double>();
+            private readonly List<double> diffStart = new List<double>();
+            private readonly List<double> diffEnd = new List<double>();
+
+            // Seeing, summed over the bands on a log grid, and a single power law past its top.
+            private double[] seeingTable;
+            private double seeingLogLo, seeingLogStep, seeingHiPx, seeingAtHi;
+
+            private FarWing() { }
+
+            internal static FarWing Create(double plateScaleArcsecPerPixel, double apertureMeters, double obstructionRatio,
+                                           PupilPad[] pads, List<Band> bands)
+            {
+                if (bands == null || bands.Count == 0 || !(plateScaleArcsecPerPixel > 0.0) || !(apertureMeters > 0.0))
+                    return null;
+
+                double totalWeight = 0.0;
+                foreach (Band b in bands)
+                    if (b.Weight > 0.0 && b.WavelengthMeters > 0.0) totalWeight += b.Weight;
+                if (!(totalWeight > 0.0)) return null;
+
+                // Circular edge length and open area, in units of the diameter (pads are in pupil radii).
+                double eps = Math.Max(0.0, Math.Min(0.95, obstructionRatio));
+                double edge = 1.0 + eps, open = 1.0 - eps * eps;
+                if (pads != null)
+                    foreach (PupilPad pad in pads)
+                        if (pad.RadiusFraction > 0.0) { edge += pad.RadiusFraction; open -= pad.RadiusFraction * pad.RadiusFraction; }
+                if (!(open > 0.0)) return null;
+
+                double pixelRad = plateScaleArcsecPerPixel * ArcsecToRad;
+                double perWavelength = edge / (Math.PI * Math.PI * Math.PI * apertureMeters * open * pixelRad);
+
+                var wing = new FarWing();
+                foreach (Band b in bands)
+                {
+                    if (!(b.Weight > 0.0) || !(b.WavelengthMeters > 0.0)) continue;
+                    if (!(b.DiffractionStartPx > 0.0) || !(b.DiffractionEndPx > b.DiffractionStartPx)) continue;
+                    wing.AddDiffraction(b.Weight / totalWeight * b.WavelengthMeters * perWavelength,
+                                        b.DiffractionStartPx, b.DiffractionEndPx);
+                }
+                wing.BuildSeeing(plateScaleArcsecPerPixel, bands, totalWeight);
+                if (wing.diffCoefficient.Count == 0 && wing.seeingTable == null) return null;
+
+                wing.Measure();
+                if (!(wing.Energy >= 0.0) || wing.Energy >= 0.5) return null;
+                return wing;
+            }
+
+            /// <summary>Share of the source's flux in a pixel at this radius, zero inside StartPx.</summary>
+            public double AtPixelRadius(double radiusPx)
+            {
+                if (!(radiusPx > StartPx)) return 0.0;
+                double v = 0.0, r3 = radiusPx * radiusPx * radiusPx;
+                for (int i = 0; i < diffCoefficient.Count; i++)
+                {
+                    if (radiusPx <= diffStart[i]) continue;
+                    double term = diffCoefficient[i] / r3;
+                    v += radiusPx < diffEnd[i] ? term * (1.0 - TaperWeight(radiusPx, diffStart[i], diffEnd[i])) : term;
+                }
+                return v + Seeing(radiusPx);
+            }
+
+            private void AddDiffraction(double coefficient, double start, double end)
+            {
+                for (int i = 0; i < diffCoefficient.Count; i++)
+                {
+                    if (Math.Abs(diffStart[i] - start) > 1e-9 || Math.Abs(diffEnd[i] - end) > 1e-9) continue;
+                    diffCoefficient[i] += coefficient;
+                    return;
+                }
+                diffCoefficient.Add(coefficient);
+                diffStart.Add(start);
+                diffEnd.Add(end);
+                StartPx = Math.Min(StartPx, start);
+                EndPx = Math.Max(EndPx, end);
+            }
+
+            private void BuildSeeing(double plateScaleArcsecPerPixel, List<Band> bands, double totalWeight)
+            {
+                int n = bands.Count;
+                var r0 = new double[n];
+                var scale = new double[n];
+                var trust = new double[n];
+                var atTrust = new double[n];
+                double pixelRad = plateScaleArcsecPerPixel * ArcsecToRad;
+                double lo = double.PositiveInfinity, hi = 0.0;
+                for (int b = 0; b < n; b++)
+                {
+                    Band band = bands[b];
+                    if (!(band.Weight > 0.0) || !(band.WavelengthMeters > 0.0) || !(band.SeeingFwhmArcsec > 0.0)) continue;
+                    if (!(band.SeeingStartPx > 0.0) || !(band.SeeingEndPx > band.SeeingStartPx)) continue;
+                    r0[b] = FriedParameterMeters(band.SeeingFwhmArcsec, band.WavelengthMeters);
+                    scale[b] = band.Weight / totalWeight
+                             * AtmosphericPerPixelScale(r0[b], band.WavelengthMeters, plateScaleArcsecPerPixel);
+                    trust[b] = SeeingQuadratureFwhm * band.SeeingFwhmArcsec / plateScaleArcsecPerPixel;
+                    atTrust[b] = scale[b] * Math.Max(0.0, AtmosphericIntensity(trust[b] * pixelRad, r0[b], band.WavelengthMeters));
+                    lo = Math.Min(lo, band.SeeingStartPx);
+                    hi = Math.Max(hi, Math.Max(trust[b], band.SeeingEndPx));
+                }
+                if (!(hi > lo)) return;
+
+                Func<double, double> value = r =>
+                {
+                    double v = 0.0;
+                    for (int b = 0; b < n; b++)
+                    {
+                        if (!(scale[b] > 0.0) || r <= bands[b].SeeingStartPx) continue;
+                        double s = r <= trust[b]
+                            ? scale[b] * Math.Max(0.0, AtmosphericIntensity(r * pixelRad, r0[b], bands[b].WavelengthMeters))
+                            : atTrust[b] * Math.Pow(r / trust[b], SeeingWingIndex);
+                        v += r < bands[b].SeeingEndPx
+                            ? s * (1.0 - TaperWeight(r, bands[b].SeeingStartPx, bands[b].SeeingEndPx)) : s;
+                    }
+                    return v;
+                };
+
+                seeingHiPx = hi;
+                seeingAtHi = value(hi);
+                seeingLogLo = Math.Log(lo);
+                seeingLogStep = (Math.Log(hi) - seeingLogLo) / (SeeingSamples - 1);
+                seeingTable = new double[SeeingSamples];
+                for (int i = 0; i < SeeingSamples; i++) seeingTable[i] = value(Math.Exp(seeingLogLo + i * seeingLogStep));
+                StartPx = Math.Min(StartPx, lo);
+                EndPx = Math.Max(EndPx, hi);
+            }
+
+            private double Seeing(double radiusPx)
+            {
+                if (seeingTable == null) return 0.0;
+                if (radiusPx >= seeingHiPx) return seeingAtHi * Math.Pow(radiusPx / seeingHiPx, SeeingWingIndex);
+                double pos = (Math.Log(radiusPx) - seeingLogLo) / seeingLogStep;
+                if (!(pos > 0.0)) return 0.0;
+                int i = Math.Min(seeingTable.Length - 2, (int)pos);
+                return seeingTable[i] + (seeingTable[i + 1] - seeingTable[i]) * (pos - i);
+            }
+
+            // Energy out to any radius: a fine log grid over the roll-offs and well past them, then the tails in closed form.
+            private void Measure()
+            {
+                const int steps = 4096;
+                double top = 4.0 * EndPx;
+                double lo = Math.Log(StartPx), step = (Math.Log(top) - lo) / steps;
+                double energy = 0.0, peak = 0.0;
+                for (int i = 0; i < steps; i++)
+                {
+                    double r = Math.Exp(lo + (i + 0.5) * step);
+                    double v = AtPixelRadius(r);
+                    energy += v * 2.0 * Math.PI * r * r * step;
+                    peak = Math.Max(peak, v);
+                }
+                foreach (double c in diffCoefficient) energy += 2.0 * Math.PI * c / top;
+                if (seeingTable != null) energy += 2.0 * Math.PI * Seeing(top) * top * top / (-SeeingWingIndex - 2.0);
+                Energy = energy;
+                PeakPerPixel = peak;
+            }
         }
     }
 }
