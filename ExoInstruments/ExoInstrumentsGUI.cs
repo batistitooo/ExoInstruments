@@ -4094,8 +4094,8 @@ namespace ExoInstruments
         ///
         /// WHY THIS IS NOT AUTOGUIDING. Autoguiding re-centres the CAMERA, and on the ground that
         /// is the whole job because the mount is what tracks. In orbit the spacecraft IS the mount:
-        /// EvaluatePointing reads vessel.angularVelocity straight off the loaded vessel and smears
-        /// the frame by it, so a telescope nobody has commanded to hold an attitude images every
+        /// EvaluatePointing measures the boresight's path during the exposure and smears the frame
+        /// by it, so a telescope nobody has commanded to hold an attitude images every
         /// source as a streak no matter how well the camera is aimed at it. Choosing a target has
         /// to move the vehicle, not just the view, and until this existed it only moved the view.
         ///

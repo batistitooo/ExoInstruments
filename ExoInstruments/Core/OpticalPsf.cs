@@ -74,6 +74,26 @@ namespace ExoInstruments.Core
         // FourierConvolution.RadialKernelSpectrum, which carries one across the whole frame.
         private const int MaxKernelRadiusPx = 128;
 
+        // Cap on a chromatic kernel: each band still fits MaxKernelRadiusPx, and the dispersion between them
+        // may carry it this far. 769 px keeps the tiled transform at 1024.
+        private const int MaxChromaticRadiusPx = 384;
+
+        // Half-width a Gaussian term is sampled to: three FWHM, where it is below 1e-11 of its peak.
+        private static int GaussianRadiusPx(double fwhmArcsec, double plateScaleArcsecPerPixel)
+        {
+            double r = Math.Ceiling(3.0 * fwhmArcsec / plateScaleArcsecPerPixel);
+            return r >= int.MaxValue || double.IsNaN(r) ? int.MaxValue : Math.Max(1, (int)r);
+        }
+
+        /// <summary>
+        /// True when a Gaussian term of this width fits in the kernel whole. One that does not has to be
+        /// applied across the frame (FourierConvolution.ConvolveGaussian): cut at the kernel's edge and
+        /// renormalised, a Gaussian much wider than the kernel is a flat square around every star.
+        /// </summary>
+        public static bool GaussianFitsKernel(double fwhmArcsec, double plateScaleArcsecPerPixel)
+            => !(fwhmArcsec > 0.0)
+            || (plateScaleArcsecPerPixel > 0.0 && GaussianRadiusPx(fwhmArcsec, plateScaleArcsecPerPixel) <= MaxKernelRadiusPx);
+
         // Kernel half-width is this many times the relevant FWHM before the ceiling above applies, far enough
         // out to carry the first several Airy rings.
         private const double KernelRadiusInFwhm = 3.0;
@@ -631,8 +651,7 @@ namespace ExoInstruments.Core
                 // A Gaussian is down to 1e-6 of peak at 2.2 FWHM, so it needs nothing like the
                 // atmospheric profile's reach; three FWHM is already beyond any pixel that could
                 // carry a value.
-                int gR = Math.Max(1, Math.Min(radiusBudgetPx,
-                    (int)Math.Ceiling(3.0 * gaussFwhm / plateScaleArcsecPerPixel)));
+                int gR = Math.Min(radiusBudgetPx, GaussianRadiusPx(gaussFwhm, plateScaleArcsecPerPixel));
                 double[] g = SampleGaussian(gR, plateScaleArcsecPerPixel, gaussFwhm);
 
                 int outR = Math.Min(radiusBudgetPx, accR + gR);
@@ -902,7 +921,9 @@ namespace ExoInstruments.Core
                 if (reach > maxRadius) maxRadius = reach;
             }
             if (kernels.Count == 0) return null;
-            maxRadius = Math.Min(MaxKernelRadiusPx, maxRadius);
+            // Past the single-band budget: a band dispersed toward the edge was cut through its body, and one
+            // dispersed past it was dropped and renormalised away. Beyond this wider cap the offset is pulled in.
+            maxRadius = Math.Min(MaxChromaticRadiusPx, maxRadius);
 
             int size = 2 * maxRadius + 1;
             var acc = new double[size * size];
@@ -917,6 +938,12 @@ namespace ExoInstruments.Core
                 // weights rather than snapped to a pixel. Snapping would quantise the smear into
                 // steps and, worse, bias the centroid by up to half a pixel.
                 double ox = used[b].OffsetX, oy = used[b].OffsetY;
+                double shift = Math.Sqrt(ox * ox + oy * oy), room = maxRadius - r - 1;
+                if (shift > room && shift > 0.0)
+                {
+                    double s = Math.Max(0.0, room) / shift;
+                    ox *= s; oy *= s;
+                }
                 int fx = (int)Math.Floor(ox), fy = (int)Math.Floor(oy);
                 double tx = ox - fx, ty = oy - fy;
 
@@ -1564,6 +1591,11 @@ namespace ExoInstruments.Core
             if (total <= 0.0) { result[radius * size + radius] = 1f; return result; }
 
             bool clip = annulus <= CircularClipBudget * total;
+
+            // Wide, and still carrying light into its corners: the profile was cut by the budget, not ended,
+            // and left square it draws a square around every bright star. Rolled off instead.
+            if (!clip && radius >= TaperMinRadiusPx) return Taper(kernel, radius);
+
             double sum = clip ? inside : total;
             for (int dy = -radius; dy <= radius; dy++)
             {
@@ -1583,5 +1615,35 @@ namespace ExoInstruments.Core
         // edge, and two orders below the several percent a compact kernel carries there, so nothing measurable
         // is ever thrown away.
         private const double CircularClipBudget = 1e-3;
+
+        // Below this a kernel is compact, and its corners hold real profile that GalSim validates square.
+        private const int TaperMinRadiusPx = 32;
+
+        // Start of the roll-off, as a fraction of the radius.
+        private const double TaperStartFraction = 0.75;
+
+        // A cosine roll-off from TaperStartFraction of the radius to zero at the inscribed circle, then unit sum.
+        private static float[] Taper(double[] kernel, int radius)
+        {
+            int size = 2 * radius + 1;
+            double start = TaperStartFraction * radius, width = radius - start;
+            var weighted = new double[size * size];
+            double sum = 0.0;
+            for (int dy = -radius; dy <= radius; dy++)
+            {
+                for (int dx = -radius; dx <= radius; dx++)
+                {
+                    double r = Math.Sqrt((double)dx * dx + (double)dy * dy);
+                    double w = r <= start ? 1.0 : r >= radius ? 0.0 : 0.5 * (1.0 + Math.Cos(Math.PI * (r - start) / width));
+                    int i = (dy + radius) * size + dx + radius;
+                    weighted[i] = kernel[i] * w;
+                    sum += weighted[i];
+                }
+            }
+            var result = new float[size * size];
+            if (!(sum > 0.0)) { result[radius * size + radius] = 1f; return result; }
+            for (int i = 0; i < result.Length; i++) result[i] = (float)(weighted[i] / sum);
+            return result;
+        }
     }
 }

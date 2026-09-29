@@ -475,7 +475,53 @@ namespace ExoInstruments.Flight
                 lastBoresightDirection = string.Format(System.Globalization.CultureInfo.InvariantCulture,
                                                        "{0:R},{1:R},{2:R}", u.x, u.y, u.z);
                 lastBoresightUt = powerLedgerUt;
+
+                if (boresightMotion.Due(powerLedgerUt)
+                    && Visualization.ObservingPlatform.TryGetEquatorialFrame(powerLedgerUt, out var frame))
+                    SampleBoresight(powerLedgerUt, frame, frame.WorldToEquatorialVector(u));
             }
+        }
+
+        // Where the boresight has actually been, for the pointing budget.
+        private readonly BoresightMotion boresightMotion = new BoresightMotion();
+        // The body the samples are taken against, empty for the sky; a change starts a new history.
+        private string motionReference = "";
+        private bool motionReferenceUsesX;
+
+        // Against the sky, or against the body the hold is tracking: what smears a tracked body is the pointing
+        // error on it, not the tracking. The body's own frame is built once per history so it cannot jump.
+        private void SampleBoresight(double ut, Visualization.ObservingPlatform.EquatorialFrameSnapshot frame, SkyVector bore)
+        {
+            string reference = "";
+            Vector3d toBody = Vector3d.zero;
+            if (pointingHoldEnabled && !string.IsNullOrEmpty(pointingTargetBody) && TryResolvePointingDirection(out toBody))
+                reference = pointingTargetBody;
+
+            if (reference != motionReference)
+            {
+                boresightMotion.Clear();
+                motionReference = reference;
+            }
+
+            if (reference.Length == 0)
+            {
+                boresightMotion.Add(ut, bore.X, bore.Y, bore.Z);
+                return;
+            }
+
+            SkyVector t = frame.WorldToEquatorialVector(toBody);
+            if (boresightMotion.Count == 0) motionReferenceUsesX = Math.Abs(t.Z) >= 0.9;
+            double ax = motionReferenceUsesX ? 1.0 : 0.0, az = motionReferenceUsesX ? 0.0 : 1.0;
+            double e1x = -az * t.Y, e1y = az * t.X - ax * t.Z, e1z = ax * t.Y;
+            double e1n = Math.Sqrt(e1x * e1x + e1y * e1y + e1z * e1z);
+            if (!(e1n > 1e-6)) return;
+            e1x /= e1n; e1y /= e1n; e1z /= e1n;
+            double e2x = t.Y * e1z - t.Z * e1y, e2y = t.Z * e1x - t.X * e1z, e2z = t.X * e1y - t.Y * e1x;
+
+            boresightMotion.Add(ut,
+                bore.X * e1x + bore.Y * e1y + bore.Z * e1z,
+                bore.X * e2x + bore.Y * e2y + bore.Z * e2z,
+                bore.X * t.X + bore.Y * t.Y + bore.Z * t.Z);
         }
 
         // ------------------------------------------------------------------ aperture door
@@ -1126,12 +1172,18 @@ namespace ExoInstruments.Flight
         /// <summary>
         /// The pointing budget for an exposure of the given length on this vehicle, right now.
         ///
-        /// The measured body rate is handed in whenever the vessel is loaded, because then KSP is
+        /// The measured boresight motion is handed in whenever the vessel is loaded, because then KSP is
         /// integrating the real attitude motion and there is nothing to model: what the control
-        /// system achieved is observable. On an unloaded vessel the attitude is frozen and
-        /// unobservable, so the analytic path runs instead.
+        /// system achieved is observable. On an unloaded vessel, or before about a second of the path
+        /// has been sampled, the analytic path runs instead. Once fine guidance holds the target the
+        /// motion is still handed in, flagged, and PointingStability sets it aside.
+        ///
+        /// integrationStartUt and integrationEndUt bound the exposure when it has been taken; the frame
+        /// can be built seconds after the shutter closed. Without them the last exposureSeconds are used.
         /// </summary>
-        public PointingBudget EvaluatePointing(double exposureSeconds, double slewRateArcsecPerSecond = 0.0)
+        public PointingBudget EvaluatePointing(double exposureSeconds, double slewRateArcsecPerSecond = 0.0,
+                                               double integrationStartUt = double.NaN,
+                                               double integrationEndUt = double.NaN)
         {
             var inputs = new PointingInputs
             {
@@ -1145,11 +1197,24 @@ namespace ExoInstruments.Flight
                 InertiaKgM2 = vesselInertiaKgM2,
             };
 
-            if (vessel != null && vessel.loaded && !vessel.packed)
+            // The path the exposure integrated. Not the body rate: at one instant it cannot tell a drift from
+            // the wobble of a held attitude, and read as a drift it smeared a held frame by thousands of
+            // arcseconds.
+            double endUt = double.IsNaN(integrationEndUt) ? Planetarium.GetUniversalTime() : integrationEndUt;
+            double window = double.IsNaN(integrationStartUt)
+                ? exposureSeconds : Math.Max(exposureSeconds, endUt - integrationStartUt);
+            if (vessel != null && vessel.loaded && !vessel.packed
+                && boresightMotion.TryEstimate(endUt, window,
+                                               out double driftArcsecPerSecond, out double wobbleArcsecRms))
             {
-                double radPerSec = vessel.angularVelocity.magnitude;
                 inputs.HasMeasuredRate = true;
-                inputs.MeasuredRateArcsecPerSecond = radPerSec * (180.0 / Math.PI) * 3600.0;
+                inputs.MeasuredRateArcsecPerSecond = driftArcsecPerSecond;
+                inputs.MeasuredWobbleArcsecRms = wobbleArcsecRms;
+
+                // Settled is acquisition over and the target on the detector: fine guidance holds from
+                // there until the player takes the controls, and SAS wobble is no longer a drift.
+                inputs.FineGuidanceLocked = controlMode == AttitudeControlMode.MomentumExchange
+                                         && !PlayerIsSteering() && GroundReadout().Settled;
             }
 
             return PointingStability.Evaluate(in inputs);

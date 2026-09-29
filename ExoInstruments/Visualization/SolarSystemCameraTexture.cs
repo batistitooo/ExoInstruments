@@ -815,8 +815,8 @@ namespace ExoInstruments.Visualization
 
         // Cells a padded frequency-domain pass may allocate. 2048x2048 complex singles is 33 MB of transient
         // working set, which covers every frame small enough for the halo to span; ZIMPOL binned 2x2 is
-        // 1024x1024 and pads to exactly this. Beyond it the kernel fallback takes over rather than the
-        // allocation growing unbounded.
+        // 1024x1024 and pads to exactly this. Beyond it the halo is applied on pixel blocks (see
+        // RadialKernelSpectrum.BuildBlocked) rather than the allocation growing unbounded.
         private const long MaxOtfTransformCells = 2048L * 2048L;
 
         // Built PSF, cached on everything it depends on (see EnsurePsfKernels).
@@ -829,6 +829,8 @@ namespace ExoInstruments.Visualization
         private double psfCacheZenithX = double.NaN;
         private double psfCacheZenithY = double.NaN;
         private double psfCachePointingFwhm = double.NaN;
+        // The pointing smear's sigma in pixels when it is too wide for the kernel and goes across the frame instead; zero otherwise.
+        private double psfCacheFrameSmearSigmaPx;
         private float[] psfCacheCore;
         private int psfCacheCoreRadius;
         private float psfCacheCoreWeight = 1f;
@@ -839,6 +841,8 @@ namespace ExoInstruments.Visualization
         // Full-frame halo spectrum, cached with the kernels: it costs a transform to prepare and a stacking
         // batch would otherwise pay for it once per sub.
         private FourierConvolution.RadialKernelSpectrum haloSpectrum;
+        // Largest pixel block the halo spectrum may be built on when the frame is too large to pad.
+        private const int MaxHaloBlockPx = 8;
         private int haloSpectrumWidth;
         private int haloSpectrumHeight;
         private double psfCacheDiffractionFwhm;
@@ -1381,7 +1385,13 @@ namespace ExoInstruments.Visualization
                 ? 0f
                 : Mathf.Clamp(ExposureSeconds, MinExposureSeconds, MaxExposureSeconds);
             HasCapturedPhoto = false;
+            integrationStartUt = Planetarium.GetUniversalTime();
+            integrationEndUt = double.NaN;
         }
+
+        // When the shutter opened and closed, for the pointing budget: the frame may be built well after.
+        private double integrationStartUt = double.NaN;
+        private double integrationEndUt = double.NaN;
 
         /// <summary>Cancels any in-progress exposure and discards the finished photo. Releases the locked aim so the next shot re-centers.</summary>
         public void DiscardCapturedPhoto()
@@ -1455,6 +1465,7 @@ namespace ExoInstruments.Visualization
                 {
                     isCapturing = false;
                     integrationComplete = true;
+                    integrationEndUt = Planetarium.GetUniversalTime();
                 }
             }
 
@@ -1867,6 +1878,9 @@ namespace ExoInstruments.Visualization
 
             north = Orthonormalize(northProbe, up);
             east = Orthonormalize(eastProbe, up);
+            // A longitude chord leans toward the pole by sin(lat) * tan(StepDeg / 2), 18" * sin(lat): taken out,
+            // so the basis is orthonormal and projecting onto it is the exact inverse of building from it.
+            east = Orthonormalize(east - north * Vector3d.Dot(east, north), up);
             return north.sqrMagnitude > 0.5 && east.sqrMagnitude > 0.5;
         }
 
@@ -2470,7 +2484,8 @@ namespace ExoInstruments.Visualization
 
             if (link != null && link.Module != null)
             {
-                inputs.Pointing = link.Module.EvaluatePointing(exposureSeconds, slewRateArcsecPerSecond);
+                inputs.Pointing = link.Module.EvaluatePointing(exposureSeconds, slewRateArcsecPerSecond,
+                                                               integrationStartUt, integrationEndUt);
             }
             else
             {
@@ -4378,7 +4393,8 @@ namespace ExoInstruments.Visualization
         // between two captures with the same settings, and the adaptive-optics solve alone builds a couple of
         // dozen trial kernels. A stacking batch therefore pays for the PSF once, not once per sub.
         private void EnsurePsfKernels(FrameComputeInputs inputs, out float[] core, out int coreRadius,
-                                      out float coreWeight, out float[] halo, out int haloRadius)
+                                      out float coreWeight, out float[] halo, out int haloRadius,
+                                      out double frameSmearSigmaPx)
         {
             double wavelength = FilterCentralWavelengthMeters(inputs.Filter);
             bool hasAo = Spec.AdaptiveOpticsFwhmArcsec > 0.0;
@@ -4401,6 +4417,12 @@ namespace ExoInstruments.Visualization
             // it changes with the exposure length and with what the spacecraft is doing, so it
             // has to be in the cache key or a longer sub would reuse a shorter one's PSF.
             double pointingFwhm = inputs.IsSpaceBased ? inputs.Pointing.EquivalentFwhmArcsec : 0.0;
+
+            // A smear too wide for the kernel is applied across the frame after it. Folded in, it was cut
+            // at the kernel's edge and renormalised into a flat 257 px square around every star. Pointing
+            // is achromatic, so taking it out of the sub-bands and convolving once more is exact.
+            bool smearAcrossFrame = !OpticalPsf.GaussianFitsKernel(pointingFwhm, inputs.PlateScaleArcsec);
+            double kernelPointingFwhm = smearAcrossFrame ? 0.0 : pointingFwhm;
 
             bool reusable = psfCacheSpec == Spec
                          && psfCacheFilter == inputs.Filter
@@ -4430,9 +4452,10 @@ namespace ExoInstruments.Visualization
                 // in the blue than in the red, which is why HST's own published widths turn over
                 // near 500 nm, so the sub-band split is what carries it (see BuildSpaceSubBands).
                 ChromaticSubBand[] subBands = inputs.IsSpaceBased
-                    ? BuildSpaceSubBands(inputs, wavelength, pointingFwhm)
+                    ? BuildSpaceSubBands(inputs, wavelength, kernelPointingFwhm)
                     : BuildSubBands(inputs, wavelength);
 
+                // The monochromatic fallback still carries the pointing; it used to drop it.
                 psfCacheCore = subBands != null
                     ? OpticalPsf.BuildChromaticKernel(
                         inputs.PlateScaleArcsec, PupilApertureMeters, PupilObstructionFraction,
@@ -4442,8 +4465,12 @@ namespace ExoInstruments.Visualization
                     : OpticalPsf.BuildKernel(
                         inputs.PlateScaleArcsec, PupilApertureMeters, PupilObstructionFraction,
                         wavelength, atmosphericFwhm, inputs.DefocusDiscRadiusPx,
-                        PupilVaneCount, PupilVaneWidthMeters, 0.0,
+                        PupilVaneCount, PupilVaneWidthMeters, kernelPointingFwhm,
                         Spec.PrimaryMirrorPads, out psfCacheCoreRadius);
+
+                psfCacheFrameSmearSigmaPx = smearAcrossFrame
+                    ? pointingFwhm / (2.0 * Math.Sqrt(2.0 * Math.Log(2.0))) / inputs.PlateScaleArcsec
+                    : 0.0;
 
                 // A real adaptive-optics PSF is two-component: a corrected core carrying the
                 // system's Strehl ratio, plus the wide halo of everything it failed to correct.
@@ -4467,8 +4494,12 @@ namespace ExoInstruments.Visualization
                                               + (double)TextureHeight * TextureHeight);
                     var table = new OpticalPsf.AtmosphericProfileTable(
                         maxLagPx, inputs.PlateScaleArcsec, psfCacheHaloR0, wavelength);
-                    haloSpectrum = FourierConvolution.RadialKernelSpectrum.Build(
-                        TextureWidth, TextureHeight, table.AtPixelRadius, MaxOtfTransformCells);
+
+                    // A frame too large to pad takes the halo on blocks of a few pixels: it is hundreds of
+                    // pixels wide and loses nothing to them, where the bounded kernel below cut it into a
+                    // near-flat 513 px square (SPHERE unbinned).
+                    haloSpectrum = FourierConvolution.RadialKernelSpectrum.BuildBlocked(
+                        TextureWidth, TextureHeight, table.AtPixelRadius, MaxOtfTransformCells, MaxHaloBlockPx);
 
                     // Bounded fallback, for a frame too large to pad for the above.
                     if (haloSpectrum == null)
@@ -4496,6 +4527,7 @@ namespace ExoInstruments.Visualization
             coreWeight = psfCacheCoreWeight;
             halo = psfCacheHalo;
             haloRadius = psfCacheHaloRadius;
+            frameSmearSigmaPx = psfCacheFrameSmearSigmaPx;
 
             // Diagnostics, read on the main thread after the task completes.
             LastDispersionSmearArcsec = Spec.HasAtmosphericDispersionCorrector
@@ -4695,9 +4727,10 @@ namespace ExoInstruments.Visualization
             // the whole signal plane, so a star and the planet beside it get the same optics and
             // nothing is blurred twice.
             EnsurePsfKernels(inputs, out float[] psfCore, out int psfRadius,
-                             out float psfCoreWeight, out float[] psfHalo, out int psfHaloRadius);
+                             out float psfCoreWeight, out float[] psfHalo, out int psfHaloRadius,
+                             out double frameSmearSigmaPx);
             MarkStage("PSF kernel");
-            ApplyPsf(signal, psfCore, psfRadius, psfCoreWeight, psfHalo, psfHaloRadius);
+            ApplyPsf(signal, psfCore, psfRadius, psfCoreWeight, psfHalo, psfHaloRadius, frameSmearSigmaPx);
             DumpStage("psf", signal);
             MarkStage("PSF convolution");
 
@@ -5648,8 +5681,11 @@ namespace ExoInstruments.Visualization
         // NOT clamped to full well: a saturated star core has to reach the blooming pass with its real over-
         // full-well value, or the charge that should spill down the column is silently discarded here instead.
         private void ApplyPsf(float[] plane, float[] kernel, int radius,
-                              float coreWeight, float[] haloKernel, int haloRadius)
+                              float coreWeight, float[] haloKernel, int haloRadius, double frameSmearSigmaPx)
         {
+            // Convolution commutes, so the frame-wide smear can go first and holds whatever the kernel does.
+            FourierConvolution.ConvolveGaussian(plane, TextureWidth, TextureHeight, frameSmearSigmaPx);
+
             if (kernel == null || radius < 1) return;
 
             int n = plane.Length;

@@ -19,6 +19,7 @@
     <Compile Include="$(Core)/Earthshine.cs" />
     <Compile Include="$(Core)/EclipticFrame.cs" />
     <Compile Include="$(Core)/PointingStability.cs" />
+    <Compile Include="$(Core)/BoresightMotion.cs" />
     <Compile Include="$(Core)/ApertureObstruction.cs" />
     <Compile Include="$(Core)/TelemetryBudget.cs" />
     <Compile Include="$(Core)/GnomonicProjection.cs" />

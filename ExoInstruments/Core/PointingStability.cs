@@ -193,13 +193,20 @@ namespace ExoInstruments.Core
                     break;
             }
 
-            // A directly measured body rate always wins over the analytic estimate: when the
+            // The measured boresight motion always wins over the analytic estimate: when the
             // vehicle is loaded and its physics are running, the game is integrating the real
             // attitude motion, and no model of what the controller ought to achieve beats
             // watching what it did achieve.
-            if (inputs.HasMeasuredRate)
+            //
+            // Except under fine guidance. The loop then closes on the guide stars, so what the wheels
+            // leave is wobble about a held target, not a drift across the detector.
+            bool fineGuidance = inputs.FineGuidanceLocked && inputs.Mode == AttitudeControlMode.MomentumExchange;
+            if (inputs.HasMeasuredRate && !fineGuidance)
             {
-                double measured = DriftSmearArcsec(inputs.MeasuredRateArcsecPerSecond, inputs.ExposureSeconds);
+                // The drift runs for the whole exposure; the wobble about it is bounded and does not grow with time.
+                double drift = DriftSmearArcsec(inputs.MeasuredRateArcsecPerSecond, inputs.ExposureSeconds);
+                double wobble = Math.Max(0.0, inputs.MeasuredWobbleArcsecRms);
+                double measured = Math.Sqrt(drift * drift + wobble * wobble);
                 if (inputs.Mode == AttitudeControlMode.ReactionControl && inputs.DeadbandArcsec > 0.0)
                     measured = Math.Min(measured, 2.0 * inputs.DeadbandArcsec / Math.Sqrt(12.0));
                 b.VehicleSmearArcsecRms = Math.Max(b.VehicleSmearArcsecRms, measured);
@@ -237,9 +244,20 @@ namespace ExoInstruments.Core
         /// <summary>Steady rate the control is failing to null, arcsec/s. Zero for a control system that is winning.</summary>
         public double ResidualDriftArcsecPerSecond;
 
-        /// <summary>True when the caller sampled the vehicle's real body rate rather than estimating it.</summary>
+        /// <summary>True when the caller measured the boresight's real motion rather than estimating it.</summary>
         public bool HasMeasuredRate;
+
+        /// <summary>Steady drift of the boresight across the sky, arcsec/s (see BoresightMotion).</summary>
         public double MeasuredRateArcsecPerSecond;
+
+        /// <summary>Rms wobble of the boresight about that drift, arcsec per axis. Bounded, so not multiplied by the exposure.</summary>
+        public double MeasuredWobbleArcsecRms;
+
+        /// <summary>
+        /// True once fine guidance holds the target: acquisition over and the boresight on the detector.
+        /// Under momentum exchange the measured rate then no longer smears the frame; thrusters cannot hold the lock.
+        /// </summary>
+        public bool FineGuidanceLocked;
     }
 
     /// <summary>What the pointing costs this frame.</summary>

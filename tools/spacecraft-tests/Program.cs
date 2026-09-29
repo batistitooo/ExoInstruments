@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Globalization;
 using ExoInstruments.Core;
 
@@ -50,6 +51,9 @@ internal static class Program
 
         Section("10. Cosmic rays in orbit (Miles et al. 2021)");
         CosmicRays();
+
+        Section("11. Measured pointing, and no flat square around stars");
+        PointingSmear();
 
         Console.WriteLine();
         Console.WriteLine($"{checks - failures}/{checks} checks passed.");
@@ -694,6 +698,36 @@ internal static class Program
         Near("a measured body rate smears by rate * time / sqrt(12)",
              d.VehicleSmearArcsecRms, 3600.0 * 100.0 / Math.Sqrt(12.0), 1e-6, "arcsec rms");
         Check("a measured rate is reported as measured", d.RateWasMeasured, "");
+
+        // Fine guidance: once the guide stars hold, the wheels' residual wobble is not a drift.
+        var locked = new PointingInputs
+        {
+            Mode = AttitudeControlMode.MomentumExchange,
+            ExposureSeconds = 300.0,
+            InstrumentJitterArcsecRms = 0.008,
+            HasMeasuredRate = true,
+            MeasuredRateArcsecPerSecond = 5.0,
+            FineGuidanceLocked = true,
+        };
+        Near("under fine guidance a measured body rate leaves the instrument's floor",
+             PointingStability.Evaluate(in locked).TotalArcsecRms, 0.008, 1e-12, "arcsec rms");
+
+        var acquiring = locked;
+        acquiring.FineGuidanceLocked = false;
+        Near("the same rate before the lock smears by rate * time / sqrt(12)",
+             PointingStability.Evaluate(in acquiring).VehicleSmearArcsecRms,
+             5.0 * 300.0 / Math.Sqrt(12.0), 1e-9, "arcsec rms");
+
+        var thrusters = locked;
+        thrusters.Mode = AttitudeControlMode.ReactionControl;
+        thrusters.ExposureSeconds = 0.11;
+        thrusters.DeadbandArcsec = 30.0;
+        thrusters.ControlTorqueNm = 1.0;
+        thrusters.InertiaKgM2 = 16200.0;
+        thrusters.MinimumPulseSeconds = 0.05;
+        double thrusterSmear = PointingStability.Evaluate(in thrusters).VehicleSmearArcsecRms;
+        Check("a lock claimed under thrusters does not hide the measured rate",
+              thrusterSmear >= 5.0 * 0.11 / Math.Sqrt(12.0) - 1e-12, $"{thrusterSmear:F4}\" rms");
     }
 
     // ------------------------------------------------------------------ 8
@@ -850,6 +884,226 @@ internal static class Program
         double ratio = eventsPerMinutePerCm2 / seaLevelPerMinutePerCm2;
         Check("orbital rate is about two orders of magnitude above sea level",
               ratio > 50.0 && ratio < 500.0, $"factor {ratio:F0}");
+    }
+
+    // ------------------------------------------------------------------ 11
+
+    // The 0.5.0 bug: a held attitude's instantaneous body rate was read as a drift over the whole exposure,
+    // giving a Gaussian thousands of arcseconds wide, which the 128 px kernel cut and renormalised into a
+    // flat 257 px square around every star (seen on ACS/WFC at bin 4, 184.66 s, V = 7.19 and 15.70).
+    private static void PointingSmear()
+    {
+        const double ArcsecToRad = Math.PI / (180.0 * 3600.0);
+
+        // A held attitude: 20" amplitude, 1.3 s period, about a fixed target. Its body rate peaks at
+        // 97"/s, which the old reading turned into a 5000" rms smear over 185 s.
+        BoresightMotion Held(double seconds)
+        {
+            var m = new BoresightMotion();
+            for (double t = 0.0; t <= seconds + 1e-9; t += 0.02)
+            {
+                double a = 20.0 * ArcsecToRad * Math.Sin(2.0 * Math.PI * t / 1.3);
+                m.Add(1000.0 + t, Math.Sin(a), 0.0, Math.Cos(a));
+            }
+            return m;
+        }
+
+        const double exposure = 184.66;
+        bool okFull = Held(exposure).TryEstimate(1000.0 + exposure, exposure, out double drift, out double wobble);
+        Check("a held attitude sampled across the exposure is measured", okFull, "");
+        Check("its wobble is not read as a drift", drift * exposure < 5.0, $"{drift:E2}\"/s");
+        Near("the wobble is the oscillation's rms per axis, 20/sqrt(2)/sqrt(2)", wobble, 10.0, 0.3, "arcsec");
+
+        var pointing = new PointingInputs
+        {
+            Mode = AttitudeControlMode.MomentumExchange,
+            ExposureSeconds = exposure,
+            InstrumentJitterArcsecRms = 0.008,
+            HasMeasuredRate = true,
+            MeasuredRateArcsecPerSecond = drift,
+            MeasuredWobbleArcsecRms = wobble,
+        };
+        double held = PointingStability.Evaluate(in pointing).TotalArcsecRms;
+        Near("so the frame is smeared by the wobble, not by rate x time", held, 10.0, 0.5, "arcsec rms");
+
+        bool okShort = Held(20.0).TryEstimate(1020.0, exposure, out double shortDrift, out double shortWobble);
+        Check("a history shorter than the exposure is not extrapolated from wobble alone",
+              okShort && shortDrift == 0.0, $"{shortDrift:E2}\"/s, wobble {shortWobble:F2}\"");
+
+        // A real drift, 5"/s, with no wobble: carried over the whole exposure even from a short history.
+        var drifting = new BoresightMotion();
+        for (double t = 0.0; t <= 30.0 + 1e-9; t += 0.02)
+        {
+            double a = 5.0 * ArcsecToRad * t;
+            drifting.Add(t, Math.Sin(a), 0.0, Math.Cos(a));
+        }
+        drifting.TryEstimate(30.0, exposure, out double realDrift, out double realWobble);
+        Near("a steady drift is measured", realDrift, 5.0, 1e-3, "arcsec/s");
+        Check("and is not mistaken for wobble", realWobble < 0.01, $"{realWobble:E2}\"");
+
+        var brief = new BoresightMotion();
+        for (double t = 0.0; t <= 0.5; t += 0.02) brief.Add(t, 0.0, 0.0, 1.0);
+        Check("half a second of history claims no measurement", !brief.TryEstimate(0.5, 10.0, out _, out _), "");
+
+        var reverted = Held(10.0);
+        reverted.Add(500.0, 0.0, 0.0, 1.0);
+        Check("time running backwards clears the history", reverted.Count == 1, $"{reverted.Count} samples");
+
+        // A vehicle tumbling at 2 deg/s sweeps past any tangent plane; it must still read as a streak.
+        var tumble = new BoresightMotion();
+        for (double t = 0.0; t <= 300.0 + 1e-9; t += 0.02)
+        {
+            double a = 2.0 * Math.PI / 180.0 * t;
+            tumble.Add(t, Math.Sin(a), 0.0, Math.Cos(a));
+        }
+        bool okTumble = tumble.TryEstimate(300.0, exposure, out double tumbleDrift, out _);
+        Near("a tumble too wide for the tangent plane is measured along its path", okTumble ? tumbleDrift : 0.0,
+             7200.0, 1.0, "arcsec/s");
+
+        // The frame can be built seconds after the shutter closed; what moved after must not count.
+        var afterShutter = new BoresightMotion();
+        for (double t = 0.0; t <= 100.0 + 1e-9; t += 0.02)
+        {
+            double a = (t <= 50.0 ? 0.0 : 100.0 * (t - 50.0)) * ArcsecToRad;
+            afterShutter.Add(t, Math.Sin(a), 0.0, Math.Cos(a));
+        }
+        afterShutter.TryEstimate(40.0, 20.0, out double stillDrift, out double stillWobble);
+        Check("motion after the integration ended is left out", stillDrift < 1e-6 && stillWobble < 1e-6,
+              $"{stillDrift:E2}\"/s, {stillWobble:E2}\"");
+
+        // The kernel side. At ACS/WFC bin 4 the 0.5.0 smear no longer fits and goes across the frame.
+        const double AcsBin4 = 0.2, OldSmearFwhm = 2589.0;
+        Check("the 0.5.0 smear does not fit the kernel", !OpticalPsf.GaussianFitsKernel(OldSmearFwhm, AcsBin4), "");
+        float[] oldKernel = OpticalPsf.BuildKernel(AcsBin4, HstApertureMeters, HstObstruction, 606e-9,
+                                                   0.0, 0.0, 0, 0.0, OldSmearFwhm, out int oldR);
+        int oldSize = 2 * oldR + 1;
+        double oldFlat = oldKernel[oldR * oldSize + oldR + 64] / oldKernel[oldR * oldSize + oldR];
+        Check("folded into the kernel it is flat to the budget, which is why it goes across the frame",
+              oldR == 128 && oldFlat > 0.99, $"radius {oldR}, 64 px out / centre {oldFlat:F4}");
+
+        // Every Gaussian the rule keeps in the kernel ends inside it: no step at the edge.
+        double worstEdge = 0.0;
+        string worstCase = "";
+        int kept = 0, spread = 0;
+        foreach (double native in new[] { 0.025, 0.0396, 0.0455, 0.05, 0.13 })
+            for (int bin = 1; bin <= 4; bin++)
+                for (double fwhm = 0.01; fwhm < 2e4; fwhm *= 2.5)
+                {
+                    double plate = native * bin;
+                    if (!OpticalPsf.GaussianFitsKernel(fwhm, plate)) { spread++; continue; }
+                    kept++;
+                    float[] k = OpticalPsf.BuildKernel(plate, HstApertureMeters, HstObstruction, 606e-9,
+                                                       0.0, 0.0, 0, 0.0, fwhm, out int r);
+                    int size = 2 * r + 1;
+                    double centre = k[r * size + r], edge = 0.0;
+                    for (int i = 0; i < size; i++)
+                        edge = Math.Max(edge, Math.Max(Math.Max(k[i], k[(size - 1) * size + i]),
+                                                       Math.Max(k[i * size], k[i * size + size - 1])));
+                    if (edge / centre > worstEdge) { worstEdge = edge / centre; worstCase = $"{fwhm:G3}\" at {plate}\"/px"; }
+                }
+        Check("every Gaussian kept in the kernel is below 1e-3 of the centre at its edge", worstEdge < 1e-3,
+              $"worst {worstEdge:E2} ({worstCase}); {kept} kept, {spread} sent across the frame");
+
+        // Across the frame: exact against a direct sum, flux conserving, and with no step anywhere.
+        const int w = 41, h = 29;
+        var src = new float[w * h];
+        var rng = new Random(7);
+        for (int i = 0; i < src.Length; i++) src[i] = (float)rng.NextDouble();
+        var fast = (float[])src.Clone();
+        const double sigma = 6.5;
+        FourierConvolution.ConvolveGaussian(fast, w, h, sigma);
+        double norm = sigma * Math.Sqrt(2.0 * Math.PI), worstDiff = 0.0;
+        for (int y = 0; y < h; y++)
+            for (int x = 0; x < w; x++)
+            {
+                double s = 0.0;
+                for (int yy = 0; yy < h; yy++)
+                    for (int xx = 0; xx < w; xx++)
+                        s += src[yy * w + xx] * Math.Exp(-0.5 * ((x - xx) * (x - xx) + (y - yy) * (y - yy)) / (sigma * sigma));
+                worstDiff = Math.Max(worstDiff, Math.Abs(s / (norm * norm) - fast[y * w + x]));
+            }
+        Check("the frame-wide Gaussian matches a direct sum", worstDiff < 1e-5, $"worst {worstDiff:E2}");
+
+        const int fw = 1024, fh = 1036;
+        var star = new float[fw * fh];
+        star[518 * fw + 512] = 1.0f;
+        double wideSigma = OldSmearFwhm / (2.0 * Math.Sqrt(2.0 * Math.Log(2.0))) / AcsBin4;
+        FourierConvolution.ConvolveGaussian(star, fw, fh, wideSigma);
+        double total = 0.0, jump = 0.0;
+        for (int i = 0; i < star.Length; i++) total += star[i];
+        for (int x = 1; x < fw; x++)
+            jump = Math.Max(jump, Math.Abs(star[518 * fw + x] - star[518 * fw + x - 1]) / star[518 * fw + 512]);
+        double expected = InFrameFraction(512, fw, wideSigma) * InFrameFraction(518, fh, wideSigma);
+        Near("a star smeared past the frame keeps exactly the light that lands on it", total, expected, 1e-4 * expected, "of its flux");
+        Check("and it is a smooth glow, not a square", jump < 1e-4, $"largest step between neighbours {jump:E2} of the peak");
+
+        // The same family on the ground: seeing wider than the kernel budget, as at low altitude through a
+        // Barlow. The kernel is cut there; it must roll off rather than end in a square step.
+        float[] seeing = OpticalPsf.BuildKernel(0.0688, 0.508, 0.47, 550e-9, 7.0, 0.0, 4, 0.0015, 0.0, out int sr);
+        int ss = 2 * sr + 1;
+        double sCentre = seeing[sr * ss + sr], sEdge = 0.0, sSum = 0.0;
+        for (int i = 0; i < ss; i++)
+            sEdge = Math.Max(sEdge, Math.Max(Math.Max(seeing[i], seeing[(ss - 1) * ss + i]),
+                                            Math.Max(seeing[i * ss], seeing[i * ss + ss - 1])));
+        for (int i = 0; i < seeing.Length; i++) sSum += seeing[i];
+        Check("a seeing profile cut by the kernel budget rolls off to nothing at its edge",
+              sr == 128 && sEdge / sCentre < 1e-6, $"radius {sr}, edge/centre {sEdge / sCentre:E2}");
+        Near("and still sums to one", sSum, 1.0, 1e-5, "");
+
+        float[] compact = OpticalPsf.BuildKernel(3.82, 0.051, 0.0, 550e-9, 0.0, 0.0, 0, 0.0, 0.0, out int cr);
+        Check("a compact kernel keeps its square support", cr < 32 && compact[0] > 0f, $"radius {cr}, corner {compact[0]:E2}");
+
+        // A sub-band dispersed past the single-band budget keeps its light instead of being dropped.
+        var bands = new List<ChromaticSubBand>
+        {
+            new ChromaticSubBand { WavelengthMeters = 550e-9, Weight = 1.0, OffsetX = 0.0, OffsetY = 0.0 },
+            new ChromaticSubBand { WavelengthMeters = 400e-9, Weight = 1.0, OffsetX = 171.0, OffsetY = 0.0 },
+        };
+        float[] chrom = OpticalPsf.BuildChromaticKernel(0.063, 8.2, 0.14, 1.2, 550e-9, 0.0, 0, 0.0, null,
+                                                        bands, out int chr);
+        int cs = 2 * chr + 1;
+        double far = 0.0, mean = 0.0;
+        for (int y = 0; y < cs; y++)
+            for (int x = 0; x < cs; x++)
+            {
+                double v = chrom[y * cs + x];
+                if (x - chr > 85) far += v;
+                mean += v * (x - chr);
+            }
+        Near("a band dispersed 171 px out keeps its half of the light", far, 0.5, 0.02, "");
+        Near("so the dispersion centroid is where the bands put it", mean, 85.5, 2.0, "px");
+
+        // An AO halo too wide to pad, taken on 2x2 blocks: the same light, and no edge anywhere.
+        // SPHERE unbinned: a 0.72" halo on 1.8 mas pixels is 400 px wide.
+        const int hw = 512, hh = 512;
+        double haloFwhmPx = 400.0;
+        Func<double, double> halo = r => Math.Exp(-0.5 * r * r / Math.Pow(haloFwhmPx / 2.3548, 2))
+                                         / (2.0 * Math.PI * Math.Pow(haloFwhmPx / 2.3548, 2));
+        var fine = FourierConvolution.RadialKernelSpectrum.BuildBlocked(hw, hh, halo, 1024L * 1024L, 8);
+        var blocked = FourierConvolution.RadialKernelSpectrum.BuildBlocked(hw, hh, halo, 512L * 512L, 8);
+        var viaFine = new float[hw * hh];
+        viaFine[256 * hw + 256] = 1.0f;
+        var viaBlocks = (float[])viaFine.Clone();
+        fine.Apply(viaFine, hw, hh);
+        blocked.Apply(viaBlocks, hw, hh);
+        double peak = viaFine[256 * hw + 256], worst = 0.0, sumA = 0.0, sumB = 0.0;
+        for (int i = 0; i < viaFine.Length; i++)
+        {
+            worst = Math.Max(worst, Math.Abs(viaFine[i] - viaBlocks[i]) / peak);
+            sumA += viaFine[i]; sumB += viaBlocks[i];
+        }
+        Check("a frame too large to pad takes the halo on blocks", fine.Block == 1 && blocked.Block == 2,
+              $"blocks {fine.Block} and {blocked.Block}");
+        Check("which reproduces the full-resolution halo", worst < 5e-3, $"worst {worst:E2} of the peak");
+        Near("with the same light on the frame", sumB, sumA, 2e-3 * sumA, "");
+    }
+
+    // Fraction of a sampled unit Gaussian centred at pixel c that falls on pixels 0..n-1.
+    private static double InFrameFraction(int c, int n, double sigma)
+    {
+        double s = 0.0;
+        for (int i = 0; i < n; i++) s += Math.Exp(-0.5 * (i - c) * (double)(i - c) / (sigma * sigma));
+        return s / (sigma * Math.Sqrt(2.0 * Math.PI));
     }
 
     // ------------------------------------------------------------------ helpers

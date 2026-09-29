@@ -176,9 +176,35 @@ namespace ExoInstruments.Core
             /// <summary>Fraction of the source's flux the grid holds; the remainder falls at lags no two sensor pixels can span.</summary>
             public double EnclosedFraction { get; }
 
+            /// <summary>Side of the pixel blocks the spectrum works on; 1 is the frame itself. See BuildBlocked.</summary>
+            public int Block { get; private set; } = 1;
+
             private RadialKernelSpectrum(float[] re, float[] im, int nx, int ny, double enclosed)
             {
                 _re = re; _im = im; Nx = nx; Ny = ny; EnclosedFraction = enclosed;
+            }
+
+            /// <summary>
+            /// As Build, and when the frame is too large to pad, on blocks of up to maxBlock pixels a side: the
+            /// frame is summed into them, convolved, and spread back bilinearly between block centres. Only for a
+            /// profile wide against the block, which loses nothing to it.
+            /// </summary>
+            public static RadialKernelSpectrum BuildBlocked(int width, int height,
+                                                            Func<double, double> profileAtPixelRadius,
+                                                            long maxTransformCells, int maxBlock)
+            {
+                if (profileAtPixelRadius == null) return null;
+                for (int f = 1; f <= Math.Max(1, maxBlock); f++)
+                {
+                    int block = f;
+                    double area = (double)f * f;
+                    RadialKernelSpectrum spectrum = Build((width + f - 1) / f, (height + f - 1) / f,
+                        r => area * profileAtPixelRadius(r * block), maxTransformCells);
+                    if (spectrum == null) continue;
+                    spectrum.Block = f;
+                    return spectrum;
+                }
+                return null;
             }
 
             /// <summary>
@@ -224,6 +250,12 @@ namespace ExoInstruments.Core
             public void Apply(float[] image, int width, int height)
             {
                 if (image == null || image.Length != width * height) return;
+                if (Block > 1) ApplyBlocked(image, width, height);
+                else ApplyFull(image, width, height);
+            }
+
+            private void ApplyFull(float[] image, int width, int height)
+            {
                 if (NextPowerOfTwoAtLeast(2 * width - 1) != Nx || NextPowerOfTwoAtLeast(2 * height - 1) != Ny) return;
 
                 var re = new double[Nx * Ny];
@@ -243,6 +275,116 @@ namespace ExoInstruments.Core
                 for (int y = 0; y < height; y++)
                     for (int x = 0; x < width; x++) image[y * width + x] = (float)re[y * Nx + x];
             }
+
+            private void ApplyBlocked(float[] image, int width, int height)
+            {
+                int f = Block, cw = (width + f - 1) / f, ch = (height + f - 1) / f;
+                var coarse = new float[cw * ch];
+                for (int y = 0; y < height; y++)
+                {
+                    int row = (y / f) * cw;
+                    for (int x = 0; x < width; x++) coarse[row + x / f] += image[y * width + x];
+                }
+
+                ApplyFull(coarse, cw, ch);
+
+                double share = 1.0 / ((double)f * f);
+                for (int y = 0; y < height; y++)
+                {
+                    double cy = (y + 0.5) / f - 0.5;
+                    int y0 = (int)Math.Floor(cy);
+                    double ty = cy - y0;
+                    int ya = Math.Max(0, Math.Min(ch - 1, y0)), yb = Math.Max(0, Math.Min(ch - 1, y0 + 1));
+                    for (int x = 0; x < width; x++)
+                    {
+                        double cx = (x + 0.5) / f - 0.5;
+                        int x0 = (int)Math.Floor(cx);
+                        double tx = cx - x0;
+                        int xa = Math.Max(0, Math.Min(cw - 1, x0)), xb = Math.Max(0, Math.Min(cw - 1, x0 + 1));
+                        double top = coarse[ya * cw + xa] * (1.0 - tx) + coarse[ya * cw + xb] * tx;
+                        double bottom = coarse[yb * cw + xa] * (1.0 - tx) + coarse[yb * cw + xb] * tx;
+                        image[y * width + x] = (float)(share * (top * (1.0 - ty) + bottom * ty));
+                    }
+                }
+            }
+        }
+
+        /// <summary>
+        /// Convolves the frame in place with a unit-sum isotropic Gaussian of any width, as one pass
+        /// along the rows and one along the columns. For a blur wider than a tiled kernel can hold:
+        /// cutting it there and renormalising turns it into a flat square.
+        /// Light carried past the frame edge is lost, as on a real sensor.
+        /// </summary>
+        public static void ConvolveGaussian(float[] image, int width, int height, double sigmaPx)
+        {
+            if (image == null || width <= 0 || height <= 0 || image.Length != width * height) return;
+            if (!(sigmaPx > 0.0) || double.IsInfinity(sigmaPx)) return;
+            GaussianPass(image, width, height, sigmaPx, alongRows: true);
+            GaussianPass(image, width, height, sigmaPx, alongRows: false);
+        }
+
+        private static void GaussianPass(float[] image, int width, int height, double sigma, bool alongRows)
+        {
+            int length = alongRows ? width : height;
+            int lines = alongRows ? height : width;
+            int n = NextPowerOfTwoAtLeast(2 * length - 1);
+            if (n <= 0) return;
+            Twiddles twiddles = TwiddlesFor(n);
+
+            // Lags past the line cannot join two of its samples, so +-(length-1) is exact. The norm is
+            // the sum over the whole lattice, so what spreads past the edge is not put back.
+            var kRe = new double[n];
+            var kIm = new double[n];
+            double norm = LatticeGaussianSum(sigma);
+            for (int d = -(length - 1); d <= length - 1; d++)
+                kRe[(d + n) % n] = Math.Exp(-0.5 * (double)d * d / (sigma * sigma)) / norm;
+            Transform1D(kRe, kIm, n, false, twiddles, 0);
+
+            Action<int, LineBuffers> pass = (line, buffers) =>
+            {
+                double[] re = buffers.Re, im = buffers.Im;
+                Array.Clear(re, 0, n);
+                Array.Clear(im, 0, n);
+                for (int i = 0; i < length; i++)
+                    re[i] = alongRows ? image[line * width + i] : image[i * width + line];
+
+                Transform1D(re, im, n, false, twiddles, 0);
+                for (int i = 0; i < n; i++)
+                {
+                    double ar = re[i], ai = im[i];
+                    re[i] = ar * kRe[i] - ai * kIm[i];
+                    im[i] = ar * kIm[i] + ai * kRe[i];
+                }
+                Transform1D(re, im, n, true, twiddles, 0);
+
+                for (int i = 0; i < length; i++)
+                {
+                    if (alongRows) image[line * width + i] = (float)re[i];
+                    else image[i * width + line] = (float)re[i];
+                }
+            };
+
+            // Lines are independent, so the result does not depend on the worker count.
+            if (ParallelWork.Worthwhile((long)n * lines))
+            {
+                Parallel.For(0, lines, ParallelWork.Options,
+                    () => new LineBuffers(n),
+                    (line, state, buffers) => { pass(line, buffers); return buffers; },
+                    buffers => { });
+                return;
+            }
+
+            var single = new LineBuffers(n);
+            for (int line = 0; line < lines; line++) pass(line, single);
+        }
+
+        // Sum of exp(-k^2 / 2 sigma^2) over every integer k. Past sigma = 1 the closed form is exact to 1e-8.
+        private static double LatticeGaussianSum(double sigma)
+        {
+            if (sigma >= 1.0) return sigma * Math.Sqrt(2.0 * Math.PI);
+            double sum = 1.0;
+            for (int k = 1; k <= 40; k++) sum += 2.0 * Math.Exp(-0.5 * (double)k * k / (sigma * sigma));
+            return sum;
         }
 
         private static int NextPowerOfTwoAtLeast(int value)
@@ -491,8 +633,8 @@ namespace ExoInstruments.Core
         }
 
         // Tables by length. A capture uses at most a handful of lengths and reuses each of them for every line
-        // of every tile, so they are built once and held; the largest this file can ask for is 2048 entries, a
-        // few tens of kilobytes.
+        // of every tile, so they are built once and held. The tiles ask for at most 2048 entries; ConvolveGaussian
+        // asks for twice the longest frame side, a few hundred kilobytes at most.
         private static readonly System.Collections.Generic.Dictionary<int, Twiddles> twiddleTables
             = new System.Collections.Generic.Dictionary<int, Twiddles>();
 
