@@ -2764,7 +2764,16 @@ namespace ExoInstruments
                 var remedies = new List<string>();
                 if (solarSystemCamera.ExposureSeconds > SolarSystemCameraTexture.MinExposureSeconds * 1.001f)
                     remedies.Add("shorten the exposure");
-                if (solarSystemCamera.Gain > SolarSystemCameraTexture.MinGain * 1.001f) remedies.Add("drop the gain");
+                int activeChannel = spec.GainChannelIndex(solarSystemCamera.Gain);
+                if (activeChannel >= 0)
+                {
+                    // The channel with the most electrons per count holds the most charge before the converter tops out.
+                    int widestChannel = activeChannel;
+                    for (int gc = 0; gc < spec.GainChannels.Length; gc++)
+                        if (spec.GainChannels[gc].ElectronsPerAdu > spec.GainChannels[widestChannel].ElectronsPerAdu) widestChannel = gc;
+                    if (widestChannel != activeChannel) remedies.Add("switch to " + spec.GainChannels[widestChannel].Name);
+                }
+                else if (solarSystemCamera.Gain > SolarSystemCameraTexture.MinGain * 1.001f) remedies.Add("drop the gain");
                 NdFilterStop[] nd = spec.AvailableNdFilters;
                 if (nd != null && nd.Length > 1 && solarSystemCamera.NdFilter != nd[nd.Length - 1])
                     remedies.Add(solarSystemCamera.NdFilter == NdFilterStop.None ? "add ND" : "use a stronger ND");
@@ -2833,10 +2842,29 @@ namespace ExoInstruments
 
             // Gain: continuous slider. 0.7 is the RC20's real minimum gain.
             GUILayout.BeginHorizontal();
-            GUILayout.Label($"Gain ({solarSystemCamera.Gain:F2}x)", GUILayout.Width(150));
-            solarSystemCamera.Gain = GUILayout.HorizontalSlider(
-                solarSystemCamera.Gain,
-                SolarSystemCameraTexture.MinGain, SolarSystemCameraTexture.MaxGain);
+            VisualTelescopeSpec gainSpec = SolarSystemCameraTexture.Spec;
+            int activeGainChannel = gainSpec != null ? gainSpec.GainChannelIndex(solarSystemCamera.Gain) : -1;
+            if (activeGainChannel >= 0)
+            {
+                // A converter with discrete channels gets one toggle per channel rather than a slider.
+                GUILayout.Label("Gain", GUILayout.Width(150));
+                for (int gc = 0; gc < gainSpec.GainChannels.Length; gc++)
+                {
+                    DetectorGainChannel option = gainSpec.GainChannels[gc];
+                    if (GUILayout.Toggle(gc == activeGainChannel, " " + option.Name, GUILayout.Width(100)) && gc != activeGainChannel)
+                        solarSystemCamera.Gain = (float)gainSpec.GainMultiplier(option);
+                }
+                DetectorGainChannel selectedChannel = gainSpec.GainChannels[activeGainChannel];
+                GUILayout.Label($"{selectedChannel.ElectronsPerAdu:F2} e-/ADU, {selectedChannel.ReadNoiseElectrons:F2} e- read noise",
+                                smallCaptionStyle);
+            }
+            else
+            {
+                GUILayout.Label($"Gain ({solarSystemCamera.Gain:F2}x)", GUILayout.Width(150));
+                solarSystemCamera.Gain = GUILayout.HorizontalSlider(
+                    solarSystemCamera.Gain,
+                    SolarSystemCameraTexture.MinGain, SolarSystemCameraTexture.MaxGain);
+            }
             GUILayout.EndHorizontal();
 
             // Cooler setpoint. Only offered where the observer really has the control: the ZWO
@@ -2914,14 +2942,17 @@ namespace ExoInstruments
                 GUILayout.EndHorizontal();
             }
 
-            // Focus: autofocus toggle + manual slider.
-            GUILayout.BeginHorizontal();
-            solarSystemCamera.Autofocus = GUILayout.Toggle(solarSystemCamera.Autofocus, " Autofocus", GUILayout.Width(120));
-            GUI.enabled = !solarSystemCamera.Autofocus;
-            GUILayout.Label("Focus", GUILayout.Width(45));
-            solarSystemCamera.FocusOffset = GUILayout.HorizontalSlider(solarSystemCamera.FocusOffset, -1f, 1f);
-            GUI.enabled = true;
-            GUILayout.EndHorizontal();
+            // Focus: autofocus toggle + manual slider, where the observer has any focus control at all.
+            if (SolarSystemCameraTexture.Spec == null || SolarSystemCameraTexture.Spec.HasObserverFocus)
+            {
+                GUILayout.BeginHorizontal();
+                solarSystemCamera.Autofocus = GUILayout.Toggle(solarSystemCamera.Autofocus, " Autofocus", GUILayout.Width(120));
+                GUI.enabled = !solarSystemCamera.Autofocus;
+                GUILayout.Label("Focus", GUILayout.Width(45));
+                solarSystemCamera.FocusOffset = GUILayout.HorizontalSlider(solarSystemCamera.FocusOffset, -1f, 1f);
+                GUI.enabled = true;
+                GUILayout.EndHorizontal();
+            }
 
             // Autoguiding, and the manual re-center that only exists to make up for its absence.
             //
@@ -3588,7 +3619,16 @@ namespace ExoInstruments
             info.ObservatoryName = spec.SiteName;
             info.ApertureMeters = spec.ApertureMeters;
             info.BinningFactor = SolarSystemCameraTexture.BinningFactor;
-            info.ReadNoiseElectrons = spec.ReadNoiseElectrons;
+            info.ReadNoiseElectrons = SolarSystemCameraTexture.ReadNoiseElectronsAt(solarSystemCamera.Gain);
+
+            // A converter with discrete channels records the channel, as a real WFPC2 header's ATODGAIN does.
+            int gainChannel = spec.GainChannelIndex(solarSystemCamera.Gain);
+            if (gainChannel >= 0)
+            {
+                info.Gain = (float)spec.GainChannels[gainChannel].Setting;
+                info.AtoDGain = spec.GainChannels[gainChannel].Setting;
+            }
+            info.InstrumentFilterKeyword = spec.FitsFilterKeyword;
             // The rate the capture ACTUALLY used, at the detector's actual temperature, rather than
             // the catalogue's reference figure; the two are the same today and would silently
             // disagree the moment a cooler setpoint exists (see Core.DarkCurrentModel).
@@ -3603,11 +3643,14 @@ namespace ExoInstruments
             info.SoftwareVersion = "ExoInstruments "
                 + System.Reflection.Assembly.GetExecutingAssembly().GetName().Version;
 
-            info.SiteLatitudeDeg = ObservatorySite.LatitudeDeg;
-            info.SiteLongitudeDeg = ObservatorySite.LongitudeDeg;
-            info.SiteElevationMeters = spec.SiteAltitudeMeters;
+            // An orbital frame has no site and no airmass: those keywords are left out rather than
+            // filled with the ground station's.
+            bool inOrbit = spec.IsSpaceBased;
+            info.SiteLatitudeDeg = inOrbit ? double.NaN : ObservatorySite.LatitudeDeg;
+            info.SiteLongitudeDeg = inOrbit ? double.NaN : ObservatorySite.LongitudeDeg;
+            info.SiteElevationMeters = inOrbit ? double.NaN : spec.SiteAltitudeMeters;
 
-            info.Airmass = solarSystemCamera.LastAirmass;
+            info.Airmass = inOrbit ? double.NaN : solarSystemCamera.LastAirmass;
             info.SeeingFwhmArcsec = solarSystemCamera.LastAtmosphericFwhmArcsec;
             info.DiffractionFwhmArcsec = solarSystemCamera.LastDiffractionFwhmArcsec;
             info.SkyBrightnessVMagPerArcsec2 = solarSystemCamera.LastSkyBrightnessVMagPerArcsec2;
@@ -3659,6 +3702,11 @@ namespace ExoInstruments
 
         static string FilterLabel(CameraFilter f)
         {
+            // The instrument's own name where it has one: Hubble's wheels hold F606W, not "L".
+            VisualTelescopeSpec active = SolarSystemCameraTexture.ActiveTelescope;
+            string own = active != null ? active.FilterName(f) : null;
+            if (!string.IsNullOrEmpty(own)) return own;
+
             switch (f)
             {
                 case CameraFilter.Luminance: return "L";

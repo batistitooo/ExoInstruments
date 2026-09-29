@@ -47,6 +47,10 @@ namespace ExoInstruments.Visualization
             public double FocalLengthMm;
             public float Gain;
             public string FilterName;
+            /// <summary>The converter channel as commanded (WFPC2's ATD-GAIN), written as ATODGAIN; zero omits it.</summary>
+            public double AtoDGain;
+            /// <summary>The instrument's own filter keyword (WFPC2: FILTNAM1), written beside FILTER on a raw frame; null omits it.</summary>
+            public string InstrumentFilterKeyword;
             public string ObjectName;
             public DateTime UtcTimestamp;
 
@@ -227,7 +231,11 @@ namespace ExoInstruments.Visualization
             }
             AppendCard(sb, "FOCALLEN", info.FocalLengthMm.ToString("F2", CultureInfo.InvariantCulture), "focal length (mm)");
             AppendCard(sb, "GAIN", info.Gain.ToString("F3", CultureInfo.InvariantCulture), "camera gain setting");
+            if (info.AtoDGain > 0.0)
+                AppendCard(sb, "ATODGAIN", info.AtoDGain.ToString("F1", CultureInfo.InvariantCulture), "analog-to-digital gain channel");
             AppendStringCard(sb, "FILTER", info.FilterName, "filter name");
+            if (info.IsCalibratedAdu && !string.IsNullOrEmpty(info.InstrumentFilterKeyword))
+                AppendStringCard(sb, info.InstrumentFilterKeyword, info.FilterName, "filter name, instrument's own keyword");
             AppendStringCard(sb, "OBJECT", info.ObjectName, "target name");
             AppendStringCard(sb, "DATE-OBS", info.UtcTimestamp.ToString("yyyy-MM-ddTHH:mm:ss.fff", CultureInfo.InvariantCulture), "UTC observation start");
 
@@ -266,9 +274,13 @@ namespace ExoInstruments.Visualization
             if (info.StackedSubs > 0)
                 AppendCard(sb, "NSTACK", info.StackedSubs.ToString(CultureInfo.InvariantCulture),
                            "sub-exposures averaged into this frame");
-            AppendCard(sb, "SITELAT", info.SiteLatitudeDeg.ToString("F6", CultureInfo.InvariantCulture), "site latitude (deg)");
-            AppendCard(sb, "SITELONG", info.SiteLongitudeDeg.ToString("F6", CultureInfo.InvariantCulture), "site longitude (deg, E positive)");
-            AppendCard(sb, "SITEELEV", info.SiteElevationMeters.ToString("F1", CultureInfo.InvariantCulture), "site elevation (m)");
+            // NaN for a frame taken in orbit, which has no site.
+            if (IsFinite(info.SiteLatitudeDeg))
+                AppendCard(sb, "SITELAT", info.SiteLatitudeDeg.ToString("F6", CultureInfo.InvariantCulture), "site latitude (deg)");
+            if (IsFinite(info.SiteLongitudeDeg))
+                AppendCard(sb, "SITELONG", info.SiteLongitudeDeg.ToString("F6", CultureInfo.InvariantCulture), "site longitude (deg, E positive)");
+            if (IsFinite(info.SiteElevationMeters))
+                AppendCard(sb, "SITEELEV", info.SiteElevationMeters.ToString("F1", CultureInfo.InvariantCulture), "site elevation (m)");
             if (info.ApertureMeters > 0.0)
                 AppendCard(sb, "APTDIA", (info.ApertureMeters * 1000.0).ToString("F1", CultureInfo.InvariantCulture), "aperture diameter (mm)");
             if (info.BinningFactor > 0)

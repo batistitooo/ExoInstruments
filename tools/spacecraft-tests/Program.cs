@@ -303,7 +303,7 @@ internal static class Program
         Check("the refusal region is one grid cell wider than the table's own hole, no more",
               outermostBlank < 20.0, $"outermost refused at {outermostBlank:F2} deg");
         Check("and the whole refusal region lies far inside every avoidance angle in the roster",
-              outermostBlank < 62.5, $"{outermostBlank:F2} deg against HST's 62.5 deg solar avoidance");
+              outermostBlank < 50.0, $"{outermostBlank:F2} deg against WFPC2's 50 deg, the roster's smallest solar avoidance");
         Check("nothing is refused outside 20 deg elongation", innermostMeasured <= 20.0 + 1e-9,
               $"innermost usable point at {innermostMeasured:F2} deg");
 
@@ -370,8 +370,8 @@ internal static class Program
         Check("never fainter than the table's own minimum",
               faintest <= ZodiacalLight.MinimumVMagPerArcsec2 + 1e-9, $"faintest sampled {faintest:F2}");
 
-        // THE SIZE OF WHAT THE OLD CONSTANT WAS GETTING WRONG, at the brightest pointing an
-        // instrument in this roster may legally take (HST's 62.5 degree solar avoidance).
+        // THE SIZE OF WHAT THE OLD CONSTANT WAS GETTING WRONG, at the closest to the Sun WFC3 and
+        // ACS may legally point (their 62.5 degree solar avoidance).
         double atLimit = ZodiacalLight.VMagPerArcsec2(62.5, 0.0);
         double error = ZodiacalLight.MinimumVMagPerArcsec2 - atLimit;
         Console.WriteLine($"    a flat pole value understates the sky by {error:F2} mag "

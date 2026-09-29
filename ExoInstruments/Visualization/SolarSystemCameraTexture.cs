@@ -213,6 +213,9 @@ namespace ExoInstruments.Visualization
             FovDeg = MaxFovDeg;
             ExposureSeconds = Mathf.Clamp(ExposureSeconds, MinExposureSeconds, MaxExposureSeconds);
             Gain = Mathf.Clamp(Gain, MinGain, MaxGain);
+            // A converter with discrete channels has nothing between them.
+            int gainChannel = Spec.GainChannelIndex(Gain);
+            if (gainChannel >= 0) Gain = (float)Spec.GainMultiplier(Spec.GainChannels[gainChannel]);
             if (Spec.AlwaysAutoguided) Autoguiding = true;
             // Falls back to a position the instrument actually carries. Luminance is the right
             // default for every wheel on the roster today and stays first choice, but it is not a
@@ -348,6 +351,10 @@ namespace ExoInstruments.Visualization
         /// </summary>
         public static double ElectronsPerAdu(double gainMultiplier)
             => Spec.ElectronsPerAduAtUnityGain / Math.Max(1e-6, gainMultiplier);
+
+        /// <summary>Read noise at a gain setting: a discrete gain channel carries its own measured figure.</summary>
+        public static double ReadNoiseElectronsAt(double gainMultiplier)
+            => Spec.ReadNoiseElectronsAtGain(gainMultiplier);
 
         /// <summary>
         /// Charge at which the ADC's top count is reached. Deliberately NOT scaled by binning:
@@ -2385,7 +2392,9 @@ namespace ExoInstruments.Visualization
             // The observer's own defocus, and under it whatever the instrument carries built in.
             // Taken as a floor rather than added: autofocus finds the best focus this optical
             // assembly HAS, which for a deliberately defocused survey photometer is not a point.
-            double manualDefocusDiscRadiusPx = Autofocus ? 0.0 : Mathf.Abs(FocusOffset) * MaxDefocusBlurPx;
+            // An instrument with no observer focus images at best focus whatever the settings say.
+            double manualDefocusDiscRadiusPx = Autofocus || !Spec.HasObserverFocus
+                ? 0.0 : Mathf.Abs(FocusOffset) * MaxDefocusBlurPx;
             double defocusDiscRadiusPx = Math.Max(Spec.BuiltInDefocusDiscRadiusPx, manualDefocusDiscRadiusPx);
             // NATIVE pixels, so the binning has to come back out: EffectivePlateScaleArcsecPerPixel
             // is per BINNED pixel (NativePlateScaleArcsecPerPixel already multiplies the pitch by
@@ -4118,7 +4127,7 @@ namespace ExoInstruments.Visualization
         {
             double skyElectrons = Math.Max(0.0, inputs.SkyElectronsPerPixel);
             double darkElectrons = Spec.DarkCurrentElectronsPerSecond * BinningFactor * BinningFactor * inputs.ExposureSeconds;
-            double noiseElectrons = Math.Sqrt(skyElectrons + darkElectrons) + Spec.ReadNoiseElectrons;
+            double noiseElectrons = Math.Sqrt(skyElectrons + darkElectrons) + ReadNoiseElectronsAt(inputs.IsoGain);
 
             return StarFieldRenderer.NoiseFloorCutoffFraction * Math.Max(1.0, noiseElectrons);
         }
@@ -5007,7 +5016,7 @@ namespace ExoInstruments.Visualization
                       Spec.RampReads,
                       Spec.RampReadNoiseAtFewReadsElectrons, Spec.RampFewReads,
                       Spec.RampReadNoiseAtManyReadsElectrons, Spec.RampManyReads)
-                : (float)Spec.ReadNoiseElectrons;
+                : (float)ReadNoiseElectronsAt(isoGain);
             for (int i = 0; i < n; i++)
                 raw[i] += NextGaussian(rngRead, readNoiseElectrons)
                         + SensorNonUniformity.OffsetElectrons(offsetFpnMap, i);
@@ -5478,10 +5487,10 @@ namespace ExoInstruments.Visualization
                         sn.PredictedElectrons, aperturePixels,
                         BackgroundAnnulusPixels(aperturePixels),
                         skyElectrons + Math.Max(0.0, local), darkElectrons,
-                        Spec.ReadNoiseElectrons, ElectronsPerAdu(Gain));
+                        ReadNoiseElectronsAt(Gain), ElectronsPerAdu(Gain));
                     sightings[i] = sn;
                 }
-                LastSupernovaNoiseElectrons = Math.Sqrt(skyElectrons + darkElectrons) + Spec.ReadNoiseElectrons;
+                LastSupernovaNoiseElectrons = Math.Sqrt(skyElectrons + darkElectrons) + ReadNoiseElectronsAt(Gain);
             }
 
             // Outside the block above on purpose. The diffuse gas does not depend on whether any
@@ -5518,7 +5527,7 @@ namespace ExoInstruments.Visualization
                     bodyElectrons, aperturePixels, BackgroundAnnulusPixels(aperturePixels),
                     Math.Max(0.0, inputs.SkyElectronsPerPixel),
                     Spec.DarkCurrentElectronsPerSecond * BinningFactor * BinningFactor * inputs.ExposureSeconds,
-                    Spec.ReadNoiseElectrons, ElectronsPerAdu(Gain));
+                    ReadNoiseElectronsAt(Gain), ElectronsPerAdu(Gain));
             }
         }
 

@@ -35,6 +35,22 @@ namespace ExoInstruments.Core
         public double BandwidthAngstrom;
         /// <summary>1.0 means NOT PUBLISHED for this filter, not a perfect one, the same convention the broadband fields use.</summary>
         public double PeakTransmission;
+        /// <summary>The filter's own name (ACS/HRC's "F330W"), or null for the generic label.</summary>
+        public string Name;
+    }
+
+    /// <summary>
+    /// One of a converter's discrete gain channels, with the conversion factor and read noise
+    /// measured on it. See VisualTelescopeSpec.GainChannels.
+    /// </summary>
+    public struct DetectorGainChannel
+    {
+        /// <summary>What the control shows, e.g. "ATD-GAIN 15".</summary>
+        public string Name;
+        /// <summary>The setting as commanded, which the ATODGAIN keyword records.</summary>
+        public double Setting;
+        public double ElectronsPerAdu;
+        public double ReadNoiseElectrons;
     }
 
     public sealed class VisualTelescopeSpec
@@ -641,6 +657,36 @@ namespace ExoInstruments.Core
         public float MinGain;
         public float MaxGain;
 
+        /// <summary>
+        /// The converter's discrete gain channels, for an instrument whose observer picks a channel
+        /// rather than turning a gain, or null. Each is selected by the multiplier that turns
+        /// ElectronsPerAduAtUnityGain into its own factor, and MinGain and MaxGain span them.
+        /// Only WFPC2 has them: ATD-GAIN 7 and 15.
+        /// </summary>
+        public DetectorGainChannel[] GainChannels;
+
+        /// <summary>The gain multiplier that selects a channel.</summary>
+        public double GainMultiplier(DetectorGainChannel channel)
+            => channel.ElectronsPerAdu > 0.0 ? ElectronsPerAduAtUnityGain / channel.ElectronsPerAdu : 1.0;
+
+        /// <summary>Index of the channel nearest a gain multiplier, or -1 without channels.</summary>
+        public int GainChannelIndex(double gainMultiplier)
+        {
+            if (GainChannels == null || GainChannels.Length == 0) return -1;
+            int best = 0;
+            for (int i = 1; i < GainChannels.Length; i++)
+                if (System.Math.Abs(GainMultiplier(GainChannels[i]) - gainMultiplier)
+                    < System.Math.Abs(GainMultiplier(GainChannels[best]) - gainMultiplier)) best = i;
+            return best;
+        }
+
+        /// <summary>Read noise at a gain multiplier: the selected channel's own where there are channels.</summary>
+        public double ReadNoiseElectronsAtGain(double gainMultiplier)
+        {
+            int i = GainChannelIndex(gainMultiplier);
+            return i >= 0 ? GainChannels[i].ReadNoiseElectrons : ReadNoiseElectrons;
+        }
+
         // Filters: real bandwidth (FWHM, Angstrom) per filter-wheel position. Luminance is the
         // wide/clear reference; R/G/B and HAlpha are each their own real filter on instruments
         // that have one (not assumed fractions of Luminance); see each entry's comment.
@@ -706,6 +752,33 @@ namespace ExoInstruments.Core
             return null;
         }
 
+        // The instrument's own name for each broadband position ("F606W"), for the wheel and the FITS
+        // header. Null keeps the generic L/R/G/B/Ha label, which is what an amateur wheel really says.
+        public string LuminanceFilterName;
+        public string RedFilterName;
+        public string GreenFilterName;
+        public string BlueFilterName;
+        public string HAlphaFilterName;
+
+        /// <summary>The instrument's own name for a wheel position, or null where the generic label stands.</summary>
+        public string FilterName(CameraFilter position)
+        {
+            switch (position)
+            {
+                case CameraFilter.Luminance: return LuminanceFilterName;
+                case CameraFilter.Red: return RedFilterName;
+                case CameraFilter.Green: return GreenFilterName;
+                case CameraFilter.Blue: return BlueFilterName;
+                case CameraFilter.HAlpha: return HAlphaFilterName;
+                default:
+                    NarrowbandFilterSpec? narrowband = Narrowband(position);
+                    return narrowband.HasValue ? narrowband.Value.Name : null;
+            }
+        }
+
+        /// <summary>The instrument's own FITS keyword for its filter, written beside FILTER (WFPC2: FILTNAM1), or null.</summary>
+        public string FitsFilterKeyword;
+
         /// <summary>
         /// Real AO-corrected resolution (FWHM, arcsec) this instrument achieves under good
         /// conditions, for an instrument with genuine adaptive optics; see
@@ -768,6 +841,12 @@ namespace ExoInstruments.Core
         /// autofocus cannot remove it, which is what a fixed optical assembly does.
         /// </summary>
         public double BuiltInDefocusDiscRadiusPx;
+
+        /// <summary>
+        /// False where the observer has no focus control at all. Hubble's focus is its secondary mirror,
+        /// moved from the ground, so its cameras offer neither autofocus nor a focus slider.
+        /// </summary>
+        public bool HasObserverFocus = true;
 
         /// <summary>
         /// True when the sensor drains overfull pixels to the substrate instead of spilling them
@@ -905,9 +984,9 @@ namespace ExoInstruments.Core
         // HubbleAcsWfc entry, from stsynphot acs,hrc.
         private static readonly NarrowbandFilterSpec[] HrcNearUvSet =
         {
-            new NarrowbandFilterSpec { Position = CameraFilter.Nuv330, CentralWavelengthNm = 335.4, BandwidthAngstrom = 588.0, PeakTransmission = 0.0976 / 0.410 },
-            new NarrowbandFilterSpec { Position = CameraFilter.Nuv250, CentralWavelengthNm = 269.6, BandwidthAngstrom = 549.0, PeakTransmission = 0.0609 / 0.341 },
-            new NarrowbandFilterSpec { Position = CameraFilter.Nuv220, CentralWavelengthNm = 222.8, BandwidthAngstrom = 485.0, PeakTransmission = 0.0472 / 0.320 },
+            new NarrowbandFilterSpec { Position = CameraFilter.Nuv330, CentralWavelengthNm = 335.4, BandwidthAngstrom = 588.0, PeakTransmission = 0.0976 / 0.410, Name = "F330W" },
+            new NarrowbandFilterSpec { Position = CameraFilter.Nuv250, CentralWavelengthNm = 269.6, BandwidthAngstrom = 549.0, PeakTransmission = 0.0609 / 0.341, Name = "F250W" },
+            new NarrowbandFilterSpec { Position = CameraFilter.Nuv220, CentralWavelengthNm = 222.8, BandwidthAngstrom = 485.0, PeakTransmission = 0.0472 / 0.320, Name = "F220W" },
         };
 
         // The amateur LRGB wheel plus the SHO narrowband set: H-alpha, [O III] and [S II], the three positions
@@ -2166,6 +2245,12 @@ namespace ExoInstruments.Core
                 CameraFilter.Luminance, CameraFilter.Red, CameraFilter.Green,
                 CameraFilter.Blue, CameraFilter.HAlpha,
             },
+            LuminanceFilterName = "F606W",
+            RedFilterName = "F625W",
+            GreenFilterName = "F547M",
+            BlueFilterName = "F438W",
+            HAlphaFilterName = "F656N",
+            HasObserverFocus = false,   // focus is the OTA secondary, moved from the ground
 
             // Field-dependent aberration is real on WFC3/UVIS and Tiny Tim carries a full
             // polynomial for it, but this pipeline's astigmatism term is a single corner
@@ -2467,6 +2552,11 @@ namespace ExoInstruments.Core
             {
                 CameraFilter.Luminance, CameraFilter.Red, CameraFilter.Green, CameraFilter.Blue,
             },
+            LuminanceFilterName = "F110W",
+            RedFilterName = "F160W",
+            GreenFilterName = "F125W",
+            BlueFilterName = "F105W",
+            HasObserverFocus = false,   // focus is the OTA secondary, moved from the ground
 
             // IHB 7.6: exposure times reachable by the MULTIACCUM sequences. RAPID reaches 2.932 s
             // at NSAMP=1 and 43.984 s at NSAMP=15; the SPARS and STEP sequences extend from there.
@@ -2845,6 +2935,12 @@ namespace ExoInstruments.Core
             RedFilterPeakTransmission = 0.399 / 0.780,         // F625W
             HAlphaFilterPeakTransmission = 0.425 / 0.766,      // F658N
             AvailableFilters = AllFilters,
+            LuminanceFilterName = "F606W",
+            RedFilterName = "F625W",
+            GreenFilterName = "F555W",
+            BlueFilterName = "F435W",
+            HAlphaFilterName = "F658N",
+            HasObserverFocus = false,   // focus is the OTA secondary, moved from the ground
 
             SiteAltitudeMeters = 0.0,
             ZenithSeeingFwhmArcsec = 0.0,
@@ -2973,6 +3069,12 @@ namespace ExoInstruments.Core
             HAlphaFilterPeakTransmission = 0.252 / 0.643,      // F658N
             AvailableFilters = HrcFilters,
             NarrowbandFilters = HrcNearUvSet,
+            LuminanceFilterName = "F606W",
+            RedFilterName = "F625W",
+            GreenFilterName = "F555W",
+            BlueFilterName = "F435W",
+            HAlphaFilterName = "F658N",
+            HasObserverFocus = false,   // focus is the OTA secondary, moved from the ground
 
             SiteAltitudeMeters = 0.0,
             ZenithSeeingFwhmArcsec = 0.0,
@@ -3013,14 +3115,16 @@ namespace ExoInstruments.Core
         ///
         /// The instrument that took the famous images of the 1990s, and the one whose converter
         /// gives up before its silicon does: a 12-bit ADC over a 90,000 e- well, so a pixel
-        /// saturates digitally at about 27,000 e- and the top two thirds of the well is
-        /// unreachable. It also sits behind its own internal stop, tighter than the telescope's.
+        /// saturates digitally at about 27,000 e- at ATD-GAIN 7 and 53,000 e- at ATD-GAIN 15, and
+        /// the top of the well is unreachable either way. It also sits behind its own internal
+        /// stop, tighter than the telescope's.
         ///
         /// WFPC2 Instrument Handbook, Cycle 17, unless another source is named.
         /// </summary>
         public static readonly VisualTelescopeSpec HubbleWfpc2Pc1 = new VisualTelescopeSpec
         {
-            AvailableNdFilters = HubbleNdStops,
+            // No ND stops, unlike the other Hubble entries: WFPC2's wheels carried none (Table 3.1), and
+            // its own answers to a bright target, a narrowband filter and ATD-GAIN 15, are both here.
             Name = "Hubble Space Telescope (OTA/WFPC2-PC1)",
             CameraName = "WFPC2/PC1",
             SiteName = "Low Earth orbit",
@@ -3064,7 +3168,8 @@ namespace ExoInstruments.Core
 
             // Table 4.1: full well ~90,000 e-, dark rate ~0.0045 e-/s at -88 C, read noise 5 e-
             // RMS. Table 4.2's PC1 column gives the read noise and gain measured together at
-            // ATD-GAIN 7: 5.24 +/- 0.30 e- and 7.12 +/- 0.41 e-/DN, and those are the pair used.
+            // ATD-GAIN 7: 5.24 +/- 0.30 e- and 7.12 +/- 0.41 e-/DN, the default pair used here.
+            // ATD-GAIN 15 is in GainChannels below.
             FullWellElectrons = 90000.0,
             ReadNoiseElectrons = 5.24,
             ElectronsPerAduAtUnityGain = 7.12,
@@ -3090,9 +3195,19 @@ namespace ExoInstruments.Core
             // Table 2.3 and Sect. 2.5: exposure times are quantised, and "an exposure time shorter
             // than the minimum allowed (0.11 seconds) is, instead, rounded up to this minimum
             // value". The quantisation itself is not modelled here, only its floor and ceiling.
+            // The table runs to 10,000 s, but its caption requires CR-splitting past 5400 s, so one
+            // readout stops there.
             MinExposureSeconds = 0.11f,
-            MaxExposureSeconds = 10000.0f,
-            MinGain = 1.0f,
+            MaxExposureSeconds = 5400.0f,
+
+            // Table 4.2, PC1. Observers chose the channel per exposure: 15 roughly doubles the digital
+            // ceiling, to about 53,000 e-, for a little more read noise.
+            GainChannels = new[]
+            {
+                new DetectorGainChannel { Name = "ATD-GAIN 7", Setting = 7.0, ElectronsPerAdu = 7.12, ReadNoiseElectrons = 5.24 },
+                new DetectorGainChannel { Name = "ATD-GAIN 15", Setting = 15.0, ElectronsPerAdu = 13.99, ReadNoiseElectrons = 7.02 },
+            },
+            MinGain = (float)(7.12 / 13.99),
             MaxGain = 1.0f,
 
             // Sect. 4.9 publishes the rate directly, which no other entry on this roster can say:
@@ -3116,28 +3231,33 @@ namespace ExoInstruments.Core
             // non-uniformity", and a bound written into a value field is an invented floor.
             PhotoResponseNonUniformity = double.NaN,
 
-            // Table 3.1, the WFPC2 Simple Filter Set, and the only instrument on this roster whose
-            // widths arrive already as FWHM and whose filter-only peak transmissions are published,
-            // so these are real values rather than the file's 1.0 convention for "not published".
-            // The table's own caption confirms both: the width is "reasonably close to the FWHM",
-            // and the values "do not include the CCD DQE or the transmission of the OTA or WFPC2
-            // optics", which is exactly what a filter field should hold.
+            // Table 3.1 centres and widths. Each peak is Table 3.1's filter-only value over how much
+            // brighter this chain came out than PC1's PHOTFLAM at ATD-GAIN 7 for a flat f_lambda source
+            // (WFPC2 Data Handbook v5.0, Table 5.1): the quotient stands in for WFPC2's own optics and
+            // the CCD's real response, which a flat peak QE and the OTA's two mirrors leave out.
             LuminanceCentralWavelengthNm = 576.7,   // F606W
             LuminanceBandwidthAngstrom = 1579.0,
-            LuminanceFilterPeakTransmission = 0.967,
+            LuminanceFilterPeakTransmission = 0.967 / 1.410,
             BlueCentralWavelengthNm = 428.3,        // F439W, the B of the handbook's own UBVRI set
             BlueBandwidthAngstrom = 464.4,
-            BlueFilterPeakTransmission = 0.682,
+            BlueFilterPeakTransmission = 0.682 / 3.367,
             GreenCentralWavelengthNm = 544.6,       // F547M
             GreenBandwidthAngstrom = 486.6,
-            GreenFilterPeakTransmission = 0.913,
+            GreenFilterPeakTransmission = 0.913 / 1.568,
             RedCentralWavelengthNm = 671.4,         // F675W, its R
             RedBandwidthAngstrom = 889.5,
-            RedFilterPeakTransmission = 0.973,
+            RedFilterPeakTransmission = 0.973 / 1.420,
             HAlphaCentralWavelengthNm = 656.4,      // F656N
             HAlphaBandwidthAngstrom = 21.5,
-            HAlphaFilterPeakTransmission = 0.778,
+            HAlphaFilterPeakTransmission = 0.778 / 1.352,
             AvailableFilters = AllFilters,
+            LuminanceFilterName = "F606W",
+            RedFilterName = "F675W",
+            GreenFilterName = "F547M",
+            BlueFilterName = "F439W",
+            HAlphaFilterName = "F656N",
+            FitsFilterKeyword = "FILTNAM1",
+            HasObserverFocus = false,   // focus is the OTA secondary, moved from the ground
 
             SiteAltitudeMeters = 0.0,
             ZenithSeeingFwhmArcsec = 0.0,
@@ -3156,9 +3276,11 @@ namespace ExoInstruments.Core
                 // entry above: HST Primer, Pointing/Orientation/Roll, and Orbital Visibility.
                 MaxSlewRateDegPerSecond = 6.0 / 60.0,
                 GuideStarAcquisitionSeconds = 6.5 * 60.0,
-                SunAvoidanceAngleDeg = 62.5,
+                // Except these two: WFPC2 flew 1993 to 2009, when the Primer's limits were 50 degrees from
+                // the Sun and 6 from the dark limb (Cycle 17 Primer, Sect. 2.3).
+                SunAvoidanceAngleDeg = 50.0,
                 BrightLimbAvoidanceAngleDeg = 20.0,
-                DarkLimbAvoidanceAngleDeg = 7.6,
+                DarkLimbAvoidanceAngleDeg = 6.0,
                 MoonAvoidanceAngleDeg = 9.0,
                 PointingJitterArcsecRms = 0.008,
 

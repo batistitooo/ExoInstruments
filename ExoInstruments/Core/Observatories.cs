@@ -663,14 +663,15 @@ namespace ExoInstruments.Core
             PrecisionExponent = 0.0,
             CadenceSeconds = 0.0,
             Citation = "WFPC2 Instrument Handbook, Cycle 17, Tables 2.3, 3.1, 4.1 and 4.2 and "
-                     + "Sects. 1.1.4, 2.5, 4.9 and 5.4. See VisualTelescopeCatalog.HubbleWfpc2Pc1 "
-                     + "for the per-figure sourcing.",
+                     + "Sects. 1.1.4, 2.5, 4.9 and 5.4; WFPC2 Data Handbook v5.0, Table 5.1; HST Primer, "
+                     + "Cycle 17, Sect. 2.3. See VisualTelescopeCatalog.HubbleWfpc2Pc1 for the per-figure sourcing.",
             Description = "The camera that took Hubble's famous images of the 1990s, on the Planetary Camera "
                         + "chip it was named for. Finer sampling than ACS/WFC and a tighter internal stop than "
                         + "the telescope's own, but its converter gives up long before its silicon does: "
-                        + "twelve bits over a 90,000-electron well means a pixel saturates at about 27,000, "
-                        + "and the top two thirds of the well can never be reached. Bright targets clip early "
-                        + "here, and that is the instrument rather than the model.",
+                        + "twelve bits over a 90,000-electron well means a pixel saturates at about 27,000 "
+                        + "at ATD-GAIN 7, or 53,000 at ATD-GAIN 15 for a little more read noise. There is no "
+                        + "ND filter, as there was none in 1993: bright targets clip early here, and the "
+                        + "answers are the higher gain and a narrowband filter.",
             IsSpaceBased = true,
             ApertureMeters = VisualTelescopeCatalog.HubbleWfpc2Pc1.ApertureMeters,
             SiteAltitudeMeters = 0.0,
