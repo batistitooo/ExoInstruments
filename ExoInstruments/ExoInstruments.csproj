@@ -17,7 +17,7 @@
         the ksp_version fields CKAN indexes. Bump ModVersion here and nowhere else.
     -->
     <PropertyGroup>
-        <ModVersion>0.5.0</ModVersion>
+        <ModVersion>0.5.1</ModVersion>
         <KspVersionMin>1.8.0</KspVersionMin>
         <KspVersionMax>1.12.5</KspVersionMax>
         <Version>$(ModVersion)</Version>
@@ -90,7 +90,7 @@
         rather than checked in, so there is exactly one place a version number is written and
         nothing to drift. KSP-AVC and MiniAVC read it in game; CKAN reads it out of the release
         zip through the netkan's $vref, which is why the mod's compatibility range does not have
-        to be repeated in ExoInstruments.netkan.
+        to be repeated in ExoInstruments.netkan or ExoInstruments.ckan.
 
         URL is deliberately absent: it is KSP-AVC's remote-update-check pointer, and pointing it
         at a file that is generated (so is not in the repository to be fetched raw) would make
@@ -241,8 +241,8 @@
 
         The layout is what both audiences already expect. A player unzips and drags GameData
         onto the KSP folder - no file to move, no folder to create, no step to get wrong.
-        CKAN reads ExoInstruments.netkan, which says `find: ExoInstruments, install_to:
-        GameData`, and finds that directory at GameData/ExoInstruments/ inside the zip.
+        CKAN installs the directory named for the identifier, GameData/ExoInstruments/ inside the
+        zip, and reads its metadata from the ExoInstruments.ckan shipped there.
 
         Staged from the repo and from $(TargetPath), never from the local install, so a
         developer's half-finished export or hand-copied file cannot leak into a release.
@@ -304,6 +304,7 @@
 
         <Copy SourceFiles="$(TargetPath)" DestinationFolder="$(PackageModDir)Plugins\" />
         <Copy SourceFiles="$(GeneratedVersionFile)" DestinationFolder="$(PackageModDir)" />
+        <Copy SourceFiles="$(ProjectDir)..\ExoInstruments.ckan" DestinationFolder="$(PackageModDir)" />
         <Copy SourceFiles="@(_ShipParts)" DestinationFolder="$(PackageModDir)Parts\%(RecursiveDir)" />
         <Copy SourceFiles="@(_ShipTextures)" DestinationFolder="$(PackageModDir)Textures\%(RecursiveDir)" />
         <Copy SourceFiles="@(_ShipPluginData)" DestinationFolder="$(PackageModDir)PluginData\%(RecursiveDir)" />
