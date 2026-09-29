@@ -938,7 +938,7 @@ namespace ExoInstruments.Core
                 // weights rather than snapped to a pixel. Snapping would quantise the smear into
                 // steps and, worse, bias the centroid by up to half a pixel.
                 double ox = used[b].OffsetX, oy = used[b].OffsetY;
-                double shift = Math.Sqrt(ox * ox + oy * oy), room = maxRadius - r - 1;
+                double shift = Math.Sqrt(ox * ox + oy * oy), room = maxRadius - r;
                 if (shift > room && shift > 0.0)
                 {
                     double s = Math.Max(0.0, room) / shift;
