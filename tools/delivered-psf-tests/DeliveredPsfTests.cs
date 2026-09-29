@@ -58,6 +58,10 @@ internal static class DeliveredPsfTests
         BinnedPixel();
 
         Console.WriteLine();
+        Console.WriteLine("E. A defocus disc is the same angle at every binning");
+        DefocusAcrossBinning();
+
+        Console.WriteLine();
         Console.WriteLine($"{clock.Elapsed.TotalSeconds:F0} s");
         Console.WriteLine(failures == 0 ? "ALL CHECKS PASSED" : failures + " FAILURE(S)");
         return failures == 0 ? 0 : 1;
@@ -206,6 +210,81 @@ internal static class DeliveredPsfTests
         Check("while the diffraction it would leave is narrower than that row", diffraction < table,
               $"{As(diffraction)}, {Pc(diffraction / table - 1.0)}");
     }
+
+    // ---------------------------------------------------------------- E
+
+    // SolarSystemCameraTexture.MaxDefocusBlurPx: the manual focus disc at full travel, native pixels.
+    private const double ManualDefocusRadiusPx = 7.0;
+
+    // The binnings the camera offers.
+    private const int MaxBinning = 4;
+
+    // Every shipped entry, through the camera's own native to binned conversion. Each disc here spans at
+    // least one binned pixel even at 4x4, so the pixel does not set the width, and the width must hold
+    // still to within the kernel's own sampling: half a binned pixel.
+    private static void DefocusAcrossBinning()
+    {
+        foreach (VisualTelescopeSpec s in VisualTelescopeCatalog.All)
+        {
+            if (s.BuiltInDefocusDiscRadiusPx > 0.0)
+                DiscAcrossBinning(s, s.BuiltInDefocusDiscRadiusPx, "built-in disc", true);
+            DiscAcrossBinning(s, ManualDefocusRadiusPx, "full manual defocus", false);
+            DiscAcrossBinning(s, 0.5 * ManualDefocusRadiusPx, "half manual defocus", false);
+        }
+
+        // The regression: the native radius handed straight to a 4x4 kernel, as the camera once did. Times
+        // four, so the conversion inside DiscFwhm hands it through unchanged.
+        VisualTelescopeSpec brite = VisualTelescopeCatalog.BriteToronto;
+        double one = DiscFwhm(brite, brite.BuiltInDefocusDiscRadiusPx, 1);
+        double unconverted = DiscFwhm(brite, brite.BuiltInDefocusDiscRadiusPx * 4.0, 4);
+        Check("BRITE's native radius drawn unconverted at 4x4 is four discs wide", unconverted > 3.5 * one,
+              $"{G(unconverted)}\" against {G(one)}\" at 1x1");
+    }
+
+    // published: the radius is a sourced figure (BRITE's 8 pixel diameter), so the kernel must draw it.
+    private static void DiscAcrossBinning(VisualTelescopeSpec s, double nativeRadiusPx, string label, bool published)
+    {
+        double native = NativeScale(s);
+        double disc = 2.0 * nativeRadiusPx * native;
+
+        bool widthHolds = true, reportHolds = true, drawsDisc = true;
+        double one = 0.0;
+        string widths = "";
+        for (int b = 1; b <= MaxBinning; b++)
+        {
+            double scale = b * native;
+            double fwhm = DiscFwhm(s, nativeRadiusPx, b);
+            if (b == 1) one = fwhm;
+            // LastDefocusDiscArcsec, as the camera computes it.
+            double reported = 2.0 * OpticalPsf.BinnedDefocusDiscRadiusPx(nativeRadiusPx, b) * scale;
+
+            widthHolds &= Math.Abs(fwhm - one) <= 0.5 * scale;
+            reportHolds &= Math.Abs(reported / disc - 1.0) <= 1e-12;
+            drawsDisc &= Math.Abs(fwhm - disc) <= 0.5 * scale;
+            widths += (b > 1 ? ", " : "") + G(fwhm);
+        }
+
+        Check($"{s.Name}, {label}: kernel width holds from 1x1 to {MaxBinning}x{MaxBinning}", widthHolds,
+              $"{widths}\" for a {G(disc)}\" disc");
+        Check($"{s.Name}, {label}: reported disc holds too", reportHolds, "");
+        if (published)
+            Check($"{s.Name}, {label}: and the kernel draws the published diameter at every binning", drawsDisc, "");
+    }
+
+    // Diffraction and the disc alone, at binning b and zoom 1, through the camera's conversion. A plain
+    // annular pupil: vanes and pads only shape the diffraction under the disc, at up to 100 times the cost.
+    private static double DiscFwhm(VisualTelescopeSpec s, double nativeRadiusPx, int b)
+    {
+        double scale = b * NativeScale(s);
+        double lambda = double.IsNaN(s.DetectorMinWavelengthNm) || double.IsNaN(s.DetectorMaxWavelengthNm)
+            ? 550e-9
+            : 0.5 * (s.DetectorMinWavelengthNm + s.DetectorMaxWavelengthNm) * 1e-9;
+        float[] k = OpticalPsf.BuildKernel(scale, s.ApertureMeters, s.SecondaryObstructionFraction, lambda, 0.0,
+                                           OpticalPsf.BinnedDefocusDiscRadiusPx(nativeRadiusPx, b), out int r);
+        return OpticalPsf.MeasureKernelFwhmArcsec(k, r, scale);
+    }
+
+    private static string G(double arcsec) => arcsec.ToString("G4", CultureInfo.InvariantCulture);
 
     // ---------------------------------------------------------------- the reference
 

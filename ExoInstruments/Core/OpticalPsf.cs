@@ -1070,6 +1070,13 @@ namespace ExoInstruments.Core
         }
 
         /// <summary>
+        /// A defocus disc radius given in native pixels, converted to the binned pixels the kernel
+        /// is sampled in. The disc is a fixed patch of the detector, so its angle cannot change with binning.
+        /// </summary>
+        public static double BinnedDefocusDiscRadiusPx(double nativeRadiusPx, int binning)
+            => nativeRadiusPx / Math.Max(1, binning);
+
+        /// <summary>
         /// The atmospheric FWHM which, once convolved with THIS telescope's own diffraction
         /// pattern, makes the finished PSF deliver exactly deliveredFwhmArcsec.
         ///

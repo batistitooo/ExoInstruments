@@ -2228,6 +2228,7 @@ namespace ExoInstruments.Visualization
             /// thread. Ignored when the instrument has adaptive optics.
             /// </summary>
             public double SeeingFwhmArcsec;
+            /// <summary>Defocus disc radius in binned pixels, the kernel's own unit.</summary>
             public double DefocusDiscRadiusPx;
 
             // --- Sky field ------------------------------------------------------------
@@ -2417,14 +2418,11 @@ namespace ExoInstruments.Visualization
             double manualDefocusDiscRadiusPx = Autofocus || !Spec.HasObserverFocus
                 ? 0.0 : Mathf.Abs(FocusOffset) * MaxDefocusBlurPx;
             double defocusDiscRadiusPx = Math.Max(Spec.BuiltInDefocusDiscRadiusPx, manualDefocusDiscRadiusPx);
-            // NATIVE pixels, so the binning has to come back out: EffectivePlateScaleArcsecPerPixel
-            // is per BINNED pixel (NativePlateScaleArcsecPerPixel already multiplies the pitch by
-            // BinningFactor). Without the divide, BRITE's fixed 4-pixel disc measured 212 arcsec at
-            // 1x1 and 849 at 4x4, the same optics delivering four times the blur from a display
-            // setting, which is the exact error ComputeGroundSeeingFwhmArcsec's comment exists to
-            // prevent. It was cosmetic while this only fed the PSF; it is a Science floor now.
-            LastDefocusDiscArcsec = 2.0 * defocusDiscRadiusPx
-                                  * EffectivePlateScaleArcsecPerPixel / Math.Max(1, BinningFactor);
+            // Both radii are native pixels, while the kernel and EffectivePlateScaleArcsecPerPixel are
+            // per binned pixel. Converted once here, so the kernel and the Science floor draw the same
+            // disc; BRITE's 212" disc used to be drawn 845" wide at 4x4.
+            double binnedDefocusRadiusPx = OpticalPsf.BinnedDefocusDiscRadiusPx(defocusDiscRadiusPx, BinningFactor);
+            LastDefocusDiscArcsec = 2.0 * binnedDefocusRadiusPx * EffectivePlateScaleArcsecPerPixel;
 
             var inputs = new FrameComputeInputs
             {
@@ -2441,7 +2439,7 @@ namespace ExoInstruments.Visualization
                 Response = response,
                 PlateScaleArcsec = EffectivePlateScaleArcsecPerPixel,
                 SeeingFwhmArcsec = seeingFwhmArcsec,
-                DefocusDiscRadiusPx = defocusDiscRadiusPx,
+                DefocusDiscRadiusPx = binnedDefocusRadiusPx,
                 TargetAngularDiameterArcsec = AngularDiameterArcsec(target),
                 IsSpaceBased = spaceBased,
             };

@@ -2,13 +2,13 @@
 
 Headless checks on how a published delivered PSF width becomes the kernel's Gaussian term:
 `OpticalPsf.GaussianFwhmForDelivered`, and the `PsfWidthPlane` each shipped catalogue entry files its
-width under.
+width under. Section E checks that a defocus disc keeps its angle at every binning.
 
 ```
 dotnet run -c Release -p:Core=../../ExoInstruments/Core
 ```
 
-Must print `ALL CHECKS PASSED`. About a second. No Unity, no KSP.
+Must print `ALL CHECKS PASSED`. A few seconds. No Unity, no KSP.
 
 ## The rule this harness follows
 
@@ -85,6 +85,21 @@ ACS/WFC 0.1149″ (−0.06 %), ACS/HRC 0.0664″ (−0.16 %), LORRI 2.3894″ (�
 The regression, as an assertion against Table 6.7: at 4x4 the diffraction kernel alone measures
 0.1613″ at 500 nm against the table's 0.067″, while the diffraction it would leave is 0.0418″, 37.6 %
 narrower than the row.
+
+## E. A defocus disc is the same angle at every binning
+
+A defocus radius is given in native pixels (BRITE's built-in disc, and the manual focus control's
+7 px at full travel), while the kernel is sampled in binned ones. The camera passed the native radius
+straight to the kernel, so the disc drawn grew with the binning while the reported
+`LastDefocusDiscArcsec` did not. BRITE's published 8 pixel diameter, 212″, measured 211″ at 1x1, 422″
+at 2x2, 634″ at 3x3 and 845″ at 4x4. Every other entry's manual focus disc did the same.
+
+Every entry in `VisualTelescopeCatalog.All`, at 1x1 to 4x4, through `OpticalPsf.BinnedDefocusDiscRadiusPx`
+as the camera calls it. Each disc spans at least one binned pixel even at 4x4, so the kernel's measured
+width must stay within half a binned pixel of its 1x1 width, and the reported diameter must not move.
+BRITE's built-in disc must also match its published diameter at every binning: 211.2, 208.1, 219.0 and
+195.3″. The pupil is the plain annulus: vanes and pads only shape the diffraction under the disc, at up
+to 100 times the cost. With the conversion removed, 51 of these checks fail, on every entry.
 
 ## What is not checked
 
