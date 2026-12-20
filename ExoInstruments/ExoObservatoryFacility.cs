@@ -2,6 +2,7 @@ using System;
 using System.Linq;
 using System.Text;
 using UnityEngine;
+using UnityEngine.EventSystems;
 using KSP.UI.Screens.DebugToolbar;
 using ExoInstruments.Core;
 
@@ -725,7 +726,22 @@ namespace ExoInstruments
         // (HighLightBuilding, TriggerClick/TriggerContextMenu) directly from
         // here, still the authentic stock glow/dialog, just triggered from a
         // path we've proven works instead of SpaceCenterBuilding's own.
-        private void OnMouseEnter() => _target?.HighLightBuilding(true);
+        // OnMouse* are raw Unity physics-raycast messages and know nothing about
+        // uGUI, so a click on the R&D tech tree (or any other KSC window) lands on
+        // the observatory collider behind it and opens its dialog on top. Stock
+        // buildings refuse input while the pointer is over a UI element or while
+        // another facility holds the KSC_FACILITIES lock; do the same here.
+        private static bool InputBlocked()
+        {
+            if (EventSystem.current != null && EventSystem.current.IsPointerOverGameObject()) return true;
+            return !InputLockManager.IsUnlocked(ControlTypes.KSC_FACILITIES);
+        }
+
+        private void OnMouseEnter()
+        {
+            if (InputBlocked()) return;
+            _target?.HighLightBuilding(true);
+        }
 
         private void OnMouseExit() => _target?.HighLightBuilding(false);
 
@@ -736,6 +752,7 @@ namespace ExoInstruments
 
         private void OnMouseUp()
         {
+            if (InputBlocked()) return;
             Debug.Log($"{Prefix} [native Unity] OnMouseUp() fired on '{name}'.");
             // Confirmed via [Exoplanets] logs: on this (old, KSP1-era) Unity
             // version OnMouseDown/OnMouseUp only ever fire for the LEFT button;
@@ -753,6 +770,7 @@ namespace ExoInstruments
 
         private void OnMouseOver()
         {
+            if (InputBlocked()) return;
             // Left click (GetMouseButtonUp(0) above, on release) opens a
             // persistent window fine. Right click triggered on the PRESS
             // (GetMouseButtonDown) closed itself the instant the button came
