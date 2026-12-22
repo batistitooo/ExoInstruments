@@ -45,5 +45,8 @@
         <Reference Update="UnityEngine.TextRenderingModule">
             <HintPath>PATH_TO_KSP_MANAGED\UnityEngine.TextRenderingModule.dll</HintPath>
         </Reference>
+        <Reference Update="UnityEngine.UI">
+            <HintPath>PATH_TO_KSP_MANAGED\UnityEngine.UI.dll</HintPath>
+        </Reference>
     </ItemGroup>
 </Project>

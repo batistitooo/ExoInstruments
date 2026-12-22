@@ -2,6 +2,7 @@ using System;
 using System.Linq;
 using System.Text;
 using UnityEngine;
+using UnityEngine.EventSystems;
 using KSP.UI.Screens.DebugToolbar;
 using ExoInstruments.Core;
 
@@ -725,7 +726,22 @@ namespace ExoInstruments
         // (HighLightBuilding, TriggerClick/TriggerContextMenu) directly from
         // here, still the authentic stock glow/dialog, just triggered from a
         // path we've proven works instead of SpaceCenterBuilding's own.
-        private void OnMouseEnter() => _target?.HighLightBuilding(true);
+        // OnMouse* are raw Unity physics-raycast messages and know nothing about
+        // uGUI, so a click on the R&D tech tree (or any other KSC window) lands on
+        // the observatory collider behind it and opens its dialog on top. Stock
+        // buildings refuse input while the pointer is over a UI element or while
+        // another facility holds the KSC_FACILITIES lock; do the same here.
+        private static bool InputBlocked()
+        {
+            if (EventSystem.current != null && EventSystem.current.IsPointerOverGameObject()) return true;
+            return !InputLockManager.IsUnlocked(ControlTypes.KSC_FACILITIES);
+        }
+
+        private void OnMouseEnter()
+        {
+            if (InputBlocked()) return;
+            _target?.HighLightBuilding(true);
+        }
 
         private void OnMouseExit() => _target?.HighLightBuilding(false);
 
@@ -736,6 +752,7 @@ namespace ExoInstruments
 
         private void OnMouseUp()
         {
+            if (InputBlocked()) return;
             Debug.Log($"{Prefix} [native Unity] OnMouseUp() fired on '{name}'.");
             // Confirmed via [Exoplanets] logs: on this (old, KSP1-era) Unity
             // version OnMouseDown/OnMouseUp only ever fire for the LEFT button;
@@ -753,6 +770,7 @@ namespace ExoInstruments
 
         private void OnMouseOver()
         {
+            if (InputBlocked()) return;
             // Left click (GetMouseButtonUp(0) above, on release) opens a
             // persistent window fine. Right click triggered on the PRESS
             // (GetMouseButtonDown) closed itself the instant the button came
@@ -826,9 +844,20 @@ namespace ExoInstruments
             Quaternion.AngleAxis(TubeOpticalTiltFromUpDeg, Vector3.forward) * Vector3.up;
 
         private Transform _dome, _telescope, _altitudeSensitive, _centerVertical, _localAnimation;
+        // Rest poses are stored relative to _frame (the dome's parent, which rides with the space centre),
+        // not in world space. KSP's floating origin re-centres world space on the active vessel outside the
+        // space centre scene, so a world-space pose written back every frame drags the dome, telescope and
+        // doors along with the vessel: in flight they hang in the sky a few hundred metres off the camera.
+        private Transform _frame;
         private Vector3 _domeRestPos, _telescopeRestPos, _altRestLocalPos, _localAnimationRestPos;
         private Quaternion _domeRestRot, _telescopeRestRot, _altRestLocalRot, _localAnimationRestRot;
-        private Vector3 _verticalAxisWorld;
+        private Vector3 _verticalAxisFrame;
+        private Vector3 _verticalAxisWorld => _frame != null ? _frame.TransformDirection(_verticalAxisFrame) : _verticalAxisFrame;
+
+        private Vector3 ToFrame(Vector3 worldPos) => _frame != null ? _frame.InverseTransformPoint(worldPos) : worldPos;
+        private Quaternion ToFrame(Quaternion worldRot) => _frame != null ? Quaternion.Inverse(_frame.rotation) * worldRot : worldRot;
+        private Vector3 FromFrame(Vector3 framePos) => _frame != null ? _frame.TransformPoint(framePos) : framePos;
+        private Quaternion FromFrame(Quaternion frameRot) => _frame != null ? _frame.rotation * frameRot : frameRot;
 
         // DIAGNOSTIC: set true to bypass real altitude tracking and instead spin the
         // tube through a continuous 0-360 deg loop around the dome-derived axis, so
@@ -868,10 +897,11 @@ namespace ExoInstruments
             _domeAnimation = domeAnimation;
             _domeOpenClipName = domeOpenClipName;
 
-            _domeRestPos = dome.position;
-            _domeRestRot = dome.rotation;
-            _telescopeRestPos = telescope.position;
-            _telescopeRestRot = telescope.rotation;
+            _frame = dome.parent;
+            _domeRestPos = ToFrame(dome.position);
+            _domeRestRot = ToFrame(dome.rotation);
+            _telescopeRestPos = ToFrame(telescope.position);
+            _telescopeRestRot = ToFrame(telescope.rotation);
             if (altitudeSensitive != null)
             {
                 _altRestLocalPos = altitudeSensitive.localPosition;
@@ -882,8 +912,8 @@ namespace ExoInstruments
             // same pivot/axis, right alongside dome and Telescope every Update.
             if (localAnimation != null)
             {
-                _localAnimationRestPos = localAnimation.position;
-                _localAnimationRestRot = localAnimation.rotation;
+                _localAnimationRestPos = ToFrame(localAnimation.position);
+                _localAnimationRestRot = ToFrame(localAnimation.rotation);
             }
 
             CelestialBody home = FlightGlobals.GetHomeBody();
@@ -893,7 +923,8 @@ namespace ExoInstruments
                 Vector3d verticalD = (Vector3d)centerVertical.position - home.position;
                 worldVertical = ((Vector3)verticalD).normalized;
             }
-            _verticalAxisWorld = ChooseClosestAxis(centerVertical, worldVertical, out _);
+            Vector3 verticalAxisWorld = ChooseClosestAxis(centerVertical, worldVertical, out _);
+            _verticalAxisFrame = _frame != null ? _frame.InverseTransformDirection(verticalAxisWorld) : verticalAxisWorld;
         }
 
         // Picks whichever of t's own local axes is closest to targetWorldDir, sign-matched so positive
@@ -924,12 +955,12 @@ namespace ExoInstruments
             }
 
             // Always rebuild from the authored rest pose, then aim from there.
-            _dome.position = _domeRestPos; _dome.rotation = _domeRestRot;
-            _telescope.position = _telescopeRestPos; _telescope.rotation = _telescopeRestRot;
+            _dome.position = FromFrame(_domeRestPos); _dome.rotation = FromFrame(_domeRestRot);
+            _telescope.position = FromFrame(_telescopeRestPos); _telescope.rotation = FromFrame(_telescopeRestRot);
             if (_localAnimation != null)
             {
-                _localAnimation.position = _localAnimationRestPos;
-                _localAnimation.rotation = _localAnimationRestRot;
+                _localAnimation.position = FromFrame(_localAnimationRestPos);
+                _localAnimation.rotation = FromFrame(_localAnimationRestRot);
             }
             if (_altitudeSensitive != null)
             {

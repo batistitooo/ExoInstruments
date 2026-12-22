@@ -58,6 +58,9 @@
         <Reference Include="UnityEngine.TextRenderingModule">
             <Private>false</Private>
         </Reference>
+        <Reference Include="UnityEngine.UI">
+            <Private>false</Private>
+        </Reference>
     </ItemGroup>
 
     <!--
